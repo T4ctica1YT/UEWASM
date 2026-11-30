@@ -400,8 +400,12 @@ planes, and point sprites. WebGPU has no point-list topology, so a point-sprite 
 the CPU into screen-aligned quads; those quads keep the point's colour and texture coordinates but have no per-pixel
 lighting. Clip planes are tested per pixel with `texkill` against the world position rather than clipping geometry.
 Shaders are cached by the shape of the declaration and state, so changing a light's position or a matrix only updates
-constants. RT patches (`D3DRS_PATCHEDGES`), paletted textures, state blocks and software vertex processing are not
-emulated.
+constants. State blocks (created, recorded, captured and applied), `P8`/`A8P8` textures through the current texture
+palette, plain point lists and `XYZRHW` points (expanded like sprites), any `SetLight` index up to 127 and software
+vertex processing are handled too; the enabled lights are packed in index order into the generator's eight slots. A
+depth buffer larger than the render target is swapped for a same-format surface of the target's size (the log says
+`[d3d9] depth buffer WxH bound with a WxH render target: using a matching … depth surface`). RT and N-patches
+(`D3DRS_PATCHEDGES`), `ProcessVertices` and point lists drawn with a game's shaders are not emulated.
 
 The build prepares this path automatically for UE2 installs: it detects 32-bit versus 64-bit, chooses the available
 D3D8 or D3D9 renderer, and writes the fixed-function settings into copies of every `System/*.ini` with an
@@ -431,17 +435,19 @@ HLE method with a synthetic CPU frame. The differences that matter are translate
 D3D8's fixed-function calls (`SetTransform`, FVF/declarations, `SetMaterial`, `SetTextureStageState`, draws) reach
 the same generated shaders, so the diagnostics above apply. Starting a D3D8 game logs
 `[d3d8] Direct3D 8 compatibility layer ready (D3D9 fixed-function backend)`. D3D8 lights, clip planes, blend
-weights and point sprites reach the same D3D9 fixed-function pipeline, so its diagnostics apply; D3D8 patches,
-palettes and state blocks are accepted but not emulated.
+weights and point sprites reach the same D3D9 fixed-function pipeline, so its diagnostics apply. D3D8 state-block
+tokens map onto D3D9 state blocks, palettes forward to the D3D9 palette store, and `D3DRS_ZBIAS` becomes `DEPTHBIAS`
+(value × -0.000005, as d3d8to9 does); D3D8 patches are accepted but not drawn.
 
 | Symptom | Cause | What to do |
 |---|---|---|
 | `[d3d9] fixed-function pipeline: generated vertex/pixel shaders …` | The game drew without shaders, so the fixed-function path is active | Expected for UE2 on its fixed-function path; include the surrounding draw log with UE2 bug reports |
 | `[d3d9] generated fixed-function … shader is invalid: …` | The generated shader failed the D3D9→WGSL translator | A generator bug; report the log line and the game's vertex declaration/texture stage state |
 | `[d3d9] draw skipped: fixed-function and shader stages cannot be mixed` | A draw bound only one of a vertex or pixel shader | UE2 normally binds neither; report the game and the draw |
-| `[d3d9] point-list draw skipped: D3DRS_POINTSPRITEENABLE is off` | A D3D9 point-list draw without point sprites; WebGPU has no point-list topology | Expected; point sprites are expanded into quads, plain points cannot be drawn |
+| `[d3d9] point-list draw with a vertex or pixel shader skipped …` | A point list drawn with a game shader; WebGPU has no point-list topology | Fixed-function points (sprites or not) are expanded into quads on the CPU; shader points would need the shader run per point |
 | `[d3d9] CreateTexture: format N not supported` | A D3D9 format with no mapping in `FMTS[]` in `d3d9.c` | Add the format there (with a CPU conversion if WebGPU has no equivalent) |
-| `[d3d9] depth buffer WxH doesn't match render target` | D3D9 allows a larger depth buffer than the colour target; WebGPU doesn't | Those draws run without depth. A real fix is to give such passes a matching depth buffer |
+| `[d3d9] depth buffer WxH bound with a WxH render target: using a matching … depth surface` | D3D9 allows a larger depth buffer than the colour target; WebGPU doesn't | Expected: the pass draws with a same-format depth surface of the target's size, whose contents are its own |
+| `[d3d9] no depth surface for a WxH render target (four sizes in use) …` | One depth buffer was bound with more than four smaller target sizes | Those draws run without depth; raise the alias count in `ds_for()` in `d3d9.c` |
 | `[d3d8] Direct3D 8 compatibility layer ready …` | A 32-bit UE2 game created a D3D8 device through the forwarding layer | Expected; the draws then appear as `[d3d9] fixed-function pipeline` diagnostics |
 | Everything offset by half a pixel, blurry UI | The half-pixel offset in the vertex shader (`D3D9_CB_EXTRA`) isn't being updated with the viewport | Check `set_cb_extra()` runs after `SetViewport`/`SetRenderTarget` |
 | Cut-out foliage or text fully missing | Alpha test: D3D9 applies it after the pixel shader; here it's emulated from `D3DRS_ALPHATESTENABLE/ALPHAFUNC/ALPHAREF` | Check those render states reach `set_cb_extra()` |

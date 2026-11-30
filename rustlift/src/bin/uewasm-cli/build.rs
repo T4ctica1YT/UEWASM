@@ -39,6 +39,18 @@ fn s(x: &str) -> String {
     x.to_string()
 }
 
+/// a UPX-packed DLL unpacks itself at run time and then jumps to code that only exists in memory: nothing in the file
+/// can be translated, so it is left out of the build (Shrek 2 ships binkmake.dll and radutil.dll packed like this)
+fn upx_packed(p: &Path) -> bool {
+    let Ok(d) = std::fs::read(p) else { return false };
+    let at = |o: usize, n: usize| d.get(o..o + n);
+    let pe = at(0x3C, 4).map_or(0, |x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
+    let nsec = at(pe + 6, 2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize);
+    let optsz = at(pe + 20, 2).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize);
+    let sec = pe + 24 + optsz;
+    (0..nsec).any(|i| at(sec + i * 40, 3) == Some(b"UPX"))
+}
+
 /// DLLs shipped with the game that it may load at runtime: (install root, [paths]); real_eos keeps the game's EOS SDK
 pub fn game_dlls(exe: &Path, real_eos: bool, log: Log) -> Res<(PathBuf, Vec<PathBuf>)> {
     let t = rust_tool("uewrecomp", log)?;
@@ -53,7 +65,11 @@ pub fn game_dlls(exe: &Path, real_eos: bool, log: Log) -> Res<(PathBuf, Vec<Path
     }
     let v: Value = serde_json::from_slice(&o.stdout).map_err(|e| e.to_string())?;
     let root = PathBuf::from(v["root"].as_str().unwrap_or(""));
-    let dlls = v["dlls"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(PathBuf::from)).collect()).unwrap_or_default();
+    let mut dlls: Vec<PathBuf> = v["dlls"].as_array().map(|a| a.iter().filter_map(|d| d.as_str().map(PathBuf::from)).collect()).unwrap_or_default();
+    for p in dlls.iter().filter(|p| upx_packed(p)).map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect::<Vec<_>>() {
+        log(&format!("{p}: UPX-packed (it unpacks itself at run time), so it is left out of the build"));
+    }
+    dlls.retain(|p| !upx_packed(p));
     Ok((root, dlls))
 }
 

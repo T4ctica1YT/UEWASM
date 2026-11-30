@@ -46,7 +46,8 @@
 #define D_T(n, m) (0x80000000u | ((uint32_t)(m) << 16) | (uint32_t)(n))
 #define D_SAT(n, m) (D_T(n, m) | (1u << 20))
 #define D_OUT(slot, m) (0xE0000000u | ((uint32_t)(m) << 16) | (uint32_t)(slot))
-#define D_OC(n) (0x80000000u | (0xFu << 16) | (uint32_t)(8 + (n)))
+/* oC0: register type 8 (COLOROUT), split as type bits 28-30 = 0 and bit 11 = 1 */
+#define D_OC(n) (0x80000000u | (1u << 11) | (0xFu << 16) | (uint32_t)(n))
 #define D_ADDR(m) (0x80000000u | (3u << 28) | ((uint32_t)(m) << 16) | 3u)
 #define MASK_X 1u
 #define MASK_Y 2u

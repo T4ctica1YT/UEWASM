@@ -46,6 +46,11 @@ instruction, a call to address 0) it prints:
 A crash in a worker with `null function` and no `[trap]` line used to mean a call to address 0 through a call cache;
 those now reach the trap with the details above.
 
+A native test build (`native.exe`) that crashes in the runtime prints `[crash] host exception … at rva …`, then
+`[rsp+N] native.exe+RVA` lines: return addresses found on the faulting thread's stack. A jump through a bad function
+pointer leaves its caller's address on top. Look the RVAs up in `native.map` beside the exe (symbol addresses there
+start at `0x140000000`) to name the runtime function.
+
 ## What the game called last: `?tracering=1`
 
 Keeps the last 64 system calls (Windows API and COM methods) quietly and prints them when the game traps:

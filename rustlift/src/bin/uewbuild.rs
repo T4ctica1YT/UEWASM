@@ -313,13 +313,21 @@ fn compile(j: &Value) {
         let is_lib = lib_set.contains(src);
         let o = obj.join(format!("{}{}.o", if is_lib { "bssl_" } else { "" }, stem(src))).to_string_lossy().into_owned();
         // peak clang memory measured on generated files: ~175 MB plus ~60 MB per MB of source
-        let mb = 190.0 + 62.0 * fs::metadata(src).map(|m| m.len()).unwrap_or(0) as f64 / 1048576.0;
+        let src_mb = fs::metadata(src).map(|m| m.len()).unwrap_or(0) as f64 / 1048576.0;
+        let mb = 190.0 + 62.0 * src_mb;
         let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let srcs = src.to_string_lossy().into_owned();
+        // one lifted function can be tens of megabytes of C on its own (Shrek 2's engine.dll has one at ~20 MB), and
+        // clang's optimizer crashes on such a function at -O1 and up, so that whole file is compiled unoptimized
+        let slow = generated && src_mb >= 16.0;
+        if slow {
+            println!("  {name}: {src_mb:.0} MB of generated C, compiling unoptimized");
+        }
         let cmd: Vec<String> = match (&clang, generated) {
             (Some(c), true) => std::iter::once(c.to_string_lossy().into_owned())
                 .chain(em.iter().cloned())
                 .chain(cflags.iter().filter(|f| !f.starts_with("-s")).cloned())
+                .chain(if slow { Some("-O0".into()) } else { None })
                 .chain(["-c".into(), srcs, "-o".into(), o])
                 .collect(),
             _ => std::iter::once(emcc.clone())

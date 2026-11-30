@@ -1,5 +1,7 @@
 // Direct3D 8 smoke test (built 32-bit, like UT2004's D3DDrv): device creation, caps and creation parameters, a managed
 // texture filled through LockRect, a vertex and index buffer, a declaration-only vertex shader, and an indexed triangle.
+// It also checks what UE2 renderers lean on: state blocks (created, recorded, applied, captured), ZBIAS, texture
+// palettes, MultiplyTransform's order, and a fixed-function point list drawn from XYZRHW vertices (no sprites).
 // D3D8 has no SDK header on current Windows SDKs, so the few vtables used here are declared directly; the 32-bit
 // stdcall calls and vtable indices are the ones this test is meant to check.
 #include <windows.h>
@@ -117,6 +119,16 @@ typedef HRESULT (D8API *PFN_SET_VIEWPORT)(Obj8*, const Viewport8*);
 typedef HRESULT (D8API *PFN_CLEAR)(Obj8*, DWORD, const RECT*, DWORD, DWORD, float, DWORD);
 typedef HRESULT (D8API *PFN_BEGIN_END)(Obj8*);
 typedef HRESULT (D8API *PFN_DRAW_INDEXED)(Obj8*, DWORD, UINT, UINT, UINT, UINT);
+typedef HRESULT (D8API *PFN_GET_RS)(Obj8*, DWORD, DWORD*);
+typedef HRESULT (D8API *PFN_GET_TRANSFORM)(Obj8*, DWORD, Matrix8*);
+typedef HRESULT (D8API *PFN_MULT_TRANSFORM)(Obj8*, DWORD, const Matrix8*);
+typedef HRESULT (D8API *PFN_SB_TOKEN_OUT)(Obj8*, DWORD*);
+typedef HRESULT (D8API *PFN_SB_TOKEN)(Obj8*, DWORD);
+typedef HRESULT (D8API *PFN_SB_CREATE)(Obj8*, DWORD, DWORD*);
+typedef HRESULT (D8API *PFN_PALETTE)(Obj8*, UINT, PALETTEENTRY*);
+typedef HRESULT (D8API *PFN_PALETTE_NUM)(Obj8*, UINT);
+typedef HRESULT (D8API *PFN_GET_PALETTE_NUM)(Obj8*, UINT*);
+typedef HRESULT (D8API *PFN_DRAW_UP)(Obj8*, DWORD, UINT, const void*, UINT);
 typedef HRESULT (D8API *PFN_PRESENT)(Obj8*, const RECT*, const RECT*, HWND, const void*);
 typedef ULONG (D8API *PFN_RELEASE)(Obj8*);
 typedef Obj8* (D8API *PFN_CREATE8)(UINT);
@@ -169,6 +181,109 @@ static HRESULT end_scene(Obj8* dev) { return ((PFN_BEGIN_END)dev->vtbl[35])(dev)
 static HRESULT draw_indexed(Obj8* dev) { return ((PFN_DRAW_INDEXED)dev->vtbl[71])(dev, D3DPT_TRIANGLELIST, 0, 3, 0, 1); }
 static HRESULT present(Obj8* dev) { return ((PFN_PRESENT)dev->vtbl[15])(dev, NULL, NULL, NULL, NULL); }
 static ULONG release(Obj8* o) { return ((PFN_RELEASE)o->vtbl[2])(o); }
+static DWORD get_rs(Obj8* dev, DWORD state) { DWORD v = 0xDEAD; ((PFN_GET_RS)dev->vtbl[51])(dev, state, &v); return v; }
+static HRESULT get_transform(Obj8* dev, DWORD state, Matrix8* m) { return ((PFN_GET_TRANSFORM)dev->vtbl[38])(dev, state, m); }
+static HRESULT mult_transform(Obj8* dev, DWORD state, const Matrix8* m) { return ((PFN_MULT_TRANSFORM)dev->vtbl[39])(dev, state, m); }
+static HRESULT begin_sb(Obj8* dev) { return ((PFN_BEGIN_END)dev->vtbl[52])(dev); }
+static HRESULT end_sb(Obj8* dev, DWORD* t) { return ((PFN_SB_TOKEN_OUT)dev->vtbl[53])(dev, t); }
+static HRESULT apply_sb(Obj8* dev, DWORD t) { return ((PFN_SB_TOKEN)dev->vtbl[54])(dev, t); }
+static HRESULT capture_sb(Obj8* dev, DWORD t) { return ((PFN_SB_TOKEN)dev->vtbl[55])(dev, t); }
+static HRESULT delete_sb(Obj8* dev, DWORD t) { return ((PFN_SB_TOKEN)dev->vtbl[56])(dev, t); }
+static HRESULT create_sb(Obj8* dev, DWORD type, DWORD* t) { return ((PFN_SB_CREATE)dev->vtbl[57])(dev, type, t); }
+static HRESULT set_palette(Obj8* dev, UINT n, PALETTEENTRY* p) { return ((PFN_PALETTE)dev->vtbl[66])(dev, n, p); }
+static HRESULT get_palette(Obj8* dev, UINT n, PALETTEENTRY* p) { return ((PFN_PALETTE)dev->vtbl[67])(dev, n, p); }
+static HRESULT set_palette_num(Obj8* dev, UINT n) { return ((PFN_PALETTE_NUM)dev->vtbl[68])(dev, n); }
+static HRESULT get_palette_num(Obj8* dev, UINT* n) { return ((PFN_GET_PALETTE_NUM)dev->vtbl[69])(dev, n); }
+static HRESULT draw_up(Obj8* dev, DWORD type, UINT n, const void* p, UINT stride) { return ((PFN_DRAW_UP)dev->vtbl[72])(dev, type, n, p, stride); }
+static DWORD fbits(float f) { DWORD u; memcpy(&u, &f, 4); return u; }
+
+#define D3DRS_ZBIAS 47
+#define D3DRS_FOGENABLE 28
+#define D3DRS_POINTSIZE 154
+#define D3DRS_POINTSPRITEENABLE 156
+#define D3DSBT_ALL 1
+#define D3DSBT_PIXELSTATE 2
+#define D3DPT_POINTLIST 1
+#define D3DFVF_XYZRHW 0x4
+#define D3DFVF_DIFFUSE 0x40
+
+/* the UE2-facing pieces: state blocks, ZBIAS, palettes and MultiplyTransform, printed so they compare with real D3D8 */
+static void state_checks(Obj8* dev)
+{
+    set_rs(dev, D3DRS_FOGENABLE, 0);
+    DWORD all = 0;
+    HRESULT hr = create_sb(dev, D3DSBT_ALL, &all);
+    set_rs(dev, D3DRS_FOGENABLE, 1);
+    apply_sb(dev, all);
+    printf("stateblock all %s fog %u\n", SUCCEEDED(hr) && all ? "ok" : "failed", get_rs(dev, D3DRS_FOGENABLE));
+    set_rs(dev, D3DRS_FOGENABLE, 1);
+    capture_sb(dev, all);
+    set_rs(dev, D3DRS_FOGENABLE, 0);
+    apply_sb(dev, all);
+    printf("stateblock captured fog %u\n", get_rs(dev, D3DRS_FOGENABLE));
+    set_rs(dev, D3DRS_FOGENABLE, 0);
+    delete_sb(dev, all);
+
+    /* recorded: the Set calls go into the block, not the device */
+    DWORD recd = 0;
+    begin_sb(dev);
+    set_rs(dev, D3DRS_LIGHTING, 1);
+    set_rs(dev, D3DRS_ZBIAS, 3);
+    hr = end_sb(dev, &recd);
+    printf("stateblock recorded %s lighting %u zbias %u\n", SUCCEEDED(hr) && recd ? "ok" : "failed", get_rs(dev, D3DRS_LIGHTING), get_rs(dev, D3DRS_ZBIAS));
+    set_rs(dev, D3DRS_FOGENABLE, 1);
+    apply_sb(dev, recd);
+    printf("stateblock applied lighting %u zbias %u fog %u\n", get_rs(dev, D3DRS_LIGHTING), get_rs(dev, D3DRS_ZBIAS), get_rs(dev, D3DRS_FOGENABLE));
+    delete_sb(dev, recd);
+    set_rs(dev, D3DRS_FOGENABLE, 0);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+    set_rs(dev, D3DRS_ZBIAS, 0);
+
+    /* a pixel-state block holds pixel states such as ZWRITEENABLE but not LIGHTING */
+    DWORD pix = 0;
+    create_sb(dev, D3DSBT_PIXELSTATE, &pix);
+    set_rs(dev, D3DRS_ZWRITEENABLE, 0);
+    set_rs(dev, D3DRS_LIGHTING, 1);
+    apply_sb(dev, pix);
+    printf("stateblock pixel zwrite %u lighting %u\n", get_rs(dev, D3DRS_ZWRITEENABLE), get_rs(dev, D3DRS_LIGHTING));
+    delete_sb(dev, pix);
+    set_rs(dev, D3DRS_ZWRITEENABLE, 1);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+
+    PALETTEENTRY pal[256];
+    for (int i = 0; i < 256; i++) { pal[i].peRed = (BYTE)i; pal[i].peGreen = (BYTE)(255 - i); pal[i].peBlue = 7; pal[i].peFlags = 0xFF; }
+    hr = set_palette(dev, 3, pal);
+    PALETTEENTRY back[256] = {};
+    get_palette(dev, 3, back);
+    set_palette_num(dev, 3);
+    UINT cur = 99;
+    get_palette_num(dev, &cur);
+    printf("palette %s entry 5 %u,%u,%u current %u\n", SUCCEEDED(hr) ? "ok" : "failed", back[5].peRed, back[5].peGreen, back[5].peBlue, cur);
+    set_palette_num(dev, 0);
+
+    /* MultiplyTransform is pMatrix times the current matrix */
+    Matrix8 t = {}, sc = {}, got = {};
+    t.m[0][0] = t.m[1][1] = t.m[2][2] = t.m[3][3] = 1.0f;
+    t.m[3][0] = 2.0f;
+    sc.m[0][0] = 3.0f; sc.m[1][1] = sc.m[2][2] = sc.m[3][3] = 1.0f;
+    set_transform(dev, D3DTS_WORLD, &t);
+    mult_transform(dev, D3DTS_WORLD, &sc);
+    get_transform(dev, D3DTS_WORLD, &got);
+    printf("multiply transform m00 %.1f m30 %.1f\n", got.m[0][0], got.m[3][0]);
+}
+
+/* a 40-pixel yellow point at (560, 60), drawn from an XYZRHW vertex without point sprites */
+struct PointVertex8 { float x, y, z, rhw; DWORD color; };
+static HRESULT draw_point(Obj8* dev)
+{
+    PointVertex8 p = { 560.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFF00 };
+    set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    set_texture(dev, NULL);
+    set_tss(dev, D3DTSS_COLOROP, 3 /* SELECTARG2 */);
+    set_rs(dev, D3DRS_POINTSPRITEENABLE, 0);
+    set_rs(dev, D3DRS_POINTSIZE, fbits(40.0f));
+    return draw_up(dev, D3DPT_POINTLIST, 1, &p, sizeof p);
+}
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
@@ -310,12 +425,16 @@ int main()
     set_transform(dev, D3DTS_PROJECTION, &ident);
     Viewport8 vp = { 0, 0, 640, 360, 0.0f, 1.0f };
     set_viewport(dev, &vp);
+    state_checks(dev);
+    set_transform(dev, D3DTS_WORLD, &ident);
 
     hr = begin_scene(dev);
     clear(dev);
     hr = draw_indexed(dev);
+    HRESULT ph = draw_point(dev);
     end_scene(dev);
     printf("draw %s\n", SUCCEEDED(hr) ? "ok" : "failed");
+    printf("point %s\n", SUCCEEDED(ph) ? "ok" : "failed");
     hr = present(dev);
     printf("present %s\n", SUCCEEDED(hr) ? "ok" : "failed");
 

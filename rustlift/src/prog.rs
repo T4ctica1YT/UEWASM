@@ -178,6 +178,15 @@ impl Program {
         self.text.iter().any(|&(s, v)| (s as i64) <= rva && rva < (s + v) as i64)
     }
 
+    /// an address whose bytes are all zero is not code: a zero-filled area some games keep in an executable section
+    /// would otherwise decode as endless `add [eax], al` (Shrek 2's engine.dll has 360 KB of it, and a stray pointer
+    /// into it produced a 20 MB C function and a wasm function too big for the browser)
+    pub fn empty_code(&self, a: u64) -> bool {
+        let rva = a.wrapping_sub(self.m.base) as usize;
+        let e = (rva + 8).min(self.m.img.len());
+        e >= rva + 4 && self.m.img[rva..e].iter().all(|&b| b == 0)
+    }
+
     pub fn decode(&self, cache: &mut HashMap<u64, Instruction>, a: u64) -> Instruction {
         if let Some(i) = cache.get(&a) {
             return *i;
@@ -434,13 +443,13 @@ impl Program {
         let mut seen = HashSet::new();
         let mut cache = HashMap::new();
         while let Some(r) = work.pop() {
-            if !seen.insert(r) {
+            if !seen.insert(r) || self.empty_code(r) {
                 continue;
             }
             let (labels, extra) = self.scan(&mut cache, r);
             self.set_block(r, labels);
             for t in extra {
-                if !self.roots.contains(&t) {
+                if !self.roots.contains(&t) && !self.empty_code(t) {
                     self.roots.insert(t);
                     self.insort(t);
                     work.push(t);
@@ -505,7 +514,7 @@ impl Program {
             let mut o = s;
             while o + 4 <= e {
                 let v = self.u32_at(o) as u64;
-                if lo <= v && v < hi && self.in_code(v) {
+                if lo <= v && v < hi && self.in_code(v) && !self.empty_code(v) {
                     self.roots.insert(v);
                 }
                 o += 4;
@@ -780,6 +789,9 @@ impl Program {
         let mut work = vec![r];
         let mut done = HashSet::new();
         let mut extra = BTreeSet::new();
+        // a straight-line run this long is data decoded as code, not a basic block; stopping keeps one bad root from
+        // turning into a wasm function the browser refuses to load
+        let mut n = 0usize;
         // rip-relative lea targets in code: function pointers, unless one turns out to be a jump table's base
         let mut lea_ptrs = BTreeSet::new();
         // every rip-relative lea in the function: (register, target)
@@ -794,6 +806,10 @@ impl Program {
                         break;
                     }
                     done.insert(a);
+                    n += 1;
+                    if n > 16384 {
+                        break;
+                    }
                     let ins = self.decode(cache, a);
                     if ins.code() == Code::INVALID {
                         break;
