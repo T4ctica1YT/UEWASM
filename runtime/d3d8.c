@@ -741,7 +741,12 @@ static void d8_dev_draw_indexed_up(CPU* c)
     uint64_t a[8] = { A2, A3, A4, ARG(5), ARG(6), ARG(7), ARG(8), ARG(9) };
     RET(d9_call(d8_hidden(THIS), 84, a, 8));
 }
-static void d8_dev_process(CPU* c) { (void)c; RET(D3DERR_INVALIDCALL); }
+/* D3D8 has no destination declaration: the destination buffer's FVF describes it */
+static void d8_dev_process(CPU* c)
+{
+    uint64_t a[6] = { A2, A3, A4, ARG(5) ? d8_hidden(ARG(5)) : 0, 0, ARG(6) };
+    RET(d9_call(d8_hidden(THIS), 85, a, 6));
+}
 
 /* ---------------------------------------------------------------- D3D8 shaders */
 

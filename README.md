@@ -67,6 +67,8 @@ release ships them.
    - Direct3D 11/DXGI on WebGPU: DXBC shaders are translated to WGSL (`dxbc_wgsl.c`), including geometry shaders
      (emulated with compute), typed buffers read and written in their real formats, UAV-only passes, background
      pipeline compilation and GPU timestamp queries;
+   - DirectSound (secondary buffers, notifications, device enumeration, and DirectSound3D buffers and listener with
+     distance rolloff and stereo panning, as UE2 games and the OpenAL router they load use it);
    - XAudio2 2.7 (mixer, submixes, reverb, X3DAudio) and WASAPI on an AudioWorklet; Ogg Vorbis and VP8/VP9 video
      are decoded natively or by the browser's hardware decoder where the game ships libvorbis/libvpx.
 
@@ -351,7 +353,7 @@ The tests are one Rust tool, `uewtest` (`rustlift/src/bin/uewtest/`, built with 
 program with MSVC, recompiles it, and compares the original exe with the native recompile and the web build:
 
 ```
-uewtest run                  # C, C++ STL, threads, files: original exe vs native recompile vs wasm
+uewtest run                  # C, C++ STL, threads, files, DirectSound3D: original exe vs native recompile vs wasm
 uewtest run --threads real   # the same with guest threads on several cores
 uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest memory (addresses past 4 GB)
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
@@ -434,6 +436,9 @@ the same D3D9→WGSL translator as game shaders. It covers:
 - any `SetLight` index up to 127 (the first eight enabled lights are used, packed in index order), D3D's default light
   for `LightEnable` on a light that was never set, and `SetSoftwareVertexProcessing` (accepted; the same pipeline runs);
 - D3D8's `D3DRS_ZBIAS` (UE2's decals), mapped to D3D9's `DEPTHBIAS` with d3d8to9's scale;
+- `ProcessVertices` (D3D9 and D3D8) on the CPU: positions to screen space through the current transforms and viewport,
+  colours and texture coordinates copied, and fixed-function lighting (material sources, ambient, directional, point
+  and spot lights) when it is on; texture-coordinate generation and specular are not applied there;
 - the existing alpha test, render state, sampler state, blending, depth/stencil and scissor handling.
 
 Generated shaders are cached by the shape of the state (declaration, texture stages, light types, blend mode), so
@@ -469,11 +474,18 @@ fixed-function path even if the ini still asks for shaders. The first fixed-func
 `[d3d9] fixed-function pipeline: generated vertex/pixel shaders …`; starting a 32-bit game also logs
 `[d3d8] Direct3D 8 compatibility layer ready`. If neither line appears, the game did not create a D3D8/D3D9 device.
 
-Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices`, and
-point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
+Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices` with a
+vertex shader, and point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
 skipped). User clip planes are tested per pixel against the world position instead of clipping geometry, and points
 are flat screen-space quads: they keep the vertex's colour and texture coordinates, but are not lit or skinned. No retail
 UE2 build has been used to verify these paths yet, so include a saved log with any UE2 bug report.
+
+UE2 audio goes through DirectSound, directly or through the OpenAL32.dll its ALAudio driver loads. Device enumeration
+lists the primary driver and one output device, and buffers created with `DSBCAPS_CTRL3D` support
+`IDirectSound3DBuffer`, with `IDirectSound3DListener` on the primary buffer. Position, minimum/maximum distance,
+rolloff, orientation and head-relative mode set each 3D buffer's volume and stereo pan. Deferred settings apply at once,
+and cones and Doppler are stored but not heard. Effects (`IDirectSoundFXGargle` and the like) and capture are not
+implemented.
 
 ## Unreal Engine 3 games
 
@@ -511,8 +523,8 @@ so there is no separate mode to pick. What differs:
 - Unreal Engine 2 support is experimental: the 64-bit Direct3D 9 fixed-function path and the 32-bit Direct3D 8
   compatibility layer implement lighting, hardware skinning, texture-coordinate generation and transforms,
   cube/volume texture stages, point sprites and point lists, clip planes, fog, state blocks and texture palettes, but
-  have not been verified against a retail build. RT/N-patches, `ProcessVertices` and shader-drawn point lists are
-  still unimplemented.
+  have not been verified against a retail build. DirectSound3D covers distance and panning only (no cones, Doppler or
+  effects). RT/N-patches and shader-drawn point lists are still unimplemented.
 - Unreal Engine 3 support: Rocket League plays offline matches and Dishonored reaches its main menu. Other UE3 games
   haven't been tried and may stop at a call nothing tested has needed yet. The Direct3D 9 layer has no hardware shadow
   maps, so UE3 falls back to its colour shadow maps.

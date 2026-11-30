@@ -1,7 +1,8 @@
 // Direct3D 8 smoke test (built 32-bit, like UT2004's D3DDrv): device creation, caps and creation parameters, a managed
 // texture filled through LockRect, a vertex and index buffer, a declaration-only vertex shader, and an indexed triangle.
 // It also checks what UE2 renderers lean on: state blocks (created, recorded, applied, captured), ZBIAS, texture
-// palettes, MultiplyTransform's order, and a fixed-function point list drawn from XYZRHW vertices (no sprites).
+// palettes, MultiplyTransform's order, a fixed-function point list drawn from XYZRHW vertices (no sprites), and
+// ProcessVertices transforming the triangle into screen space.
 // D3D8 has no SDK header on current Windows SDKs, so the few vtables used here are declared directly; the 32-bit
 // stdcall calls and vtable indices are the ones this test is meant to check.
 #include <windows.h>
@@ -129,6 +130,7 @@ typedef HRESULT (D8API *PFN_PALETTE)(Obj8*, UINT, PALETTEENTRY*);
 typedef HRESULT (D8API *PFN_PALETTE_NUM)(Obj8*, UINT);
 typedef HRESULT (D8API *PFN_GET_PALETTE_NUM)(Obj8*, UINT*);
 typedef HRESULT (D8API *PFN_DRAW_UP)(Obj8*, DWORD, UINT, const void*, UINT);
+typedef HRESULT (D8API *PFN_PROCESS)(Obj8*, UINT, UINT, UINT, Obj8*, DWORD);
 typedef HRESULT (D8API *PFN_PRESENT)(Obj8*, const RECT*, const RECT*, HWND, const void*);
 typedef ULONG (D8API *PFN_RELEASE)(Obj8*);
 typedef Obj8* (D8API *PFN_CREATE8)(UINT);
@@ -196,6 +198,7 @@ static HRESULT set_palette_num(Obj8* dev, UINT n) { return ((PFN_PALETTE_NUM)dev
 static HRESULT get_palette_num(Obj8* dev, UINT* n) { return ((PFN_GET_PALETTE_NUM)dev->vtbl[69])(dev, n); }
 static HRESULT draw_up(Obj8* dev, DWORD type, UINT n, const void* p, UINT stride) { return ((PFN_DRAW_UP)dev->vtbl[72])(dev, type, n, p, stride); }
 static DWORD fbits(float f) { DWORD u; memcpy(&u, &f, 4); return u; }
+static HRESULT process_vertices(Obj8* dev, UINT n, Obj8* dst) { return ((PFN_PROCESS)dev->vtbl[74])(dev, 0, 0, n, dst, 0); }
 
 #define D3DRS_ZBIAS 47
 #define D3DRS_FOGENABLE 28
@@ -274,6 +277,39 @@ static void state_checks(Obj8* dev)
 
 /* a 40-pixel yellow point at (560, 60), drawn from an XYZRHW vertex without point sprites */
 struct PointVertex8 { float x, y, z, rhw; DWORD color; };
+
+/* the triangle's three vertices through ProcessVertices into an XYZRHW | DIFFUSE buffer (identity matrices, a
+   640x360 viewport, lighting off: v0 lands at 320, 36). Current Windows' d3d8.dll refuses ProcessVertices with
+   D3DERR_INVALIDCALL whatever the buffers, so there is no reference output: the line goes to stderr, outside the
+   comparison, for the native and web runs to show */
+static void process_check(Obj8* dev, const Vertex8* verts)
+{
+    /* a readable source: software vertex processing cannot read the WRITEONLY buffer the triangle was drawn from */
+    Obj8* vb = NULL;
+    if (FAILED(((PFN_CREATE_VB)dev->vtbl[23])(dev, 3 * sizeof(Vertex8), 0x10 /* SOFTWAREPROCESSING */, 0, D3DPOOL_MANAGED, &vb)) || !vb) {
+        fprintf(stderr, "process source failed\n");
+        return;
+    }
+    void* sp = NULL;
+    if (SUCCEEDED(buf_lock(vb, 3 * sizeof(Vertex8), &sp))) { memcpy(sp, verts, 3 * sizeof(Vertex8)); buf_unlock(vb); }
+    Obj8* dst = NULL;
+    HRESULT hr = ((PFN_CREATE_VB)dev->vtbl[23])(dev, 3 * sizeof(PointVertex8), 0x10 /* SOFTWAREPROCESSING */, 0x4 | 0x40, 2 /* SYSTEMMEM */, &dst);
+    if (FAILED(hr) || !dst) { fprintf(stderr, "process buffer failed %08lx\n", (unsigned long)hr); release(vb); return; }
+    set_vs(dev, 0x2 | 0x40 | 0x100);     /* D3D8 processes FVF sources only: XYZ | DIFFUSE | TEX1, as Vertex8 lays them out */
+    set_stream(dev, vb);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+    hr = process_vertices(dev, 3, dst);
+    PointVertex8* p = NULL;
+    if (SUCCEEDED(hr) && SUCCEEDED(buf_lock(dst, 3 * sizeof(PointVertex8), (void**)&p)) && p) {
+        fprintf(stderr, "process ok v0 %.1f %.1f %.2f %.2f %08lx v1 %.1f %.1f %08lx\n", p[0].x, p[0].y, p[0].z, p[0].rhw, (unsigned long)p[0].color,
+               p[1].x, p[1].y, (unsigned long)p[1].color);
+        buf_unlock(dst);
+    } else {
+        fprintf(stderr, "process failed %08lx\n", (unsigned long)hr);
+    }
+    release(dst);
+    release(vb);
+}
 static HRESULT draw_point(Obj8* dev)
 {
     PointVertex8 p = { 560.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFF00 };
@@ -435,6 +471,7 @@ int main()
     end_scene(dev);
     printf("draw %s\n", SUCCEEDED(hr) ? "ok" : "failed");
     printf("point %s\n", SUCCEEDED(ph) ? "ok" : "failed");
+    process_check(dev, verts);
     hr = present(dev);
     printf("present %s\n", SUCCEEDED(hr) ? "ok" : "failed");
 
