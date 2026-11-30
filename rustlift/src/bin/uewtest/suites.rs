@@ -444,7 +444,13 @@ pub fn gfx(args: &[String]) -> bool {
     let want = if srgb { (63, 89, 149) } else { (13, 25, 76) };
     println!("corner pixel {corner:?} (expect about {want:?} clear colour)");
     println!("center pixel {center:?} (expect a mix of red/green/blue from the triangle)");
-    let ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > 40;
+    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > 40;
+    if d3d8 {
+        // the fixed-function point list: one 40-pixel yellow XYZRHW point at (560, 60), expanded on the CPU
+        let point = px(560, 60);
+        println!("point pixel {point:?} (expect about (255, 255, 0): a plain point, no sprite)");
+        ok &= near(point, (255, 255, 0), 40);
+    }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

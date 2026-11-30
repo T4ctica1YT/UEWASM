@@ -280,6 +280,18 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* e)
     if (once++) return EXCEPTION_CONTINUE_SEARCH;
     char* img = (char*)GetModuleHandleW(NULL);
     host_log("[crash] host exception %08lx at rva %llx", code, (unsigned long long)((char*)e->ExceptionRecord->ExceptionAddress - img));
+#ifdef _M_X64
+    {
+        /* the faulting thread's stack: return addresses into this image (a jump through a bad pointer leaves its
+           caller's on top), to look up in native.map */
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(img + ((IMAGE_DOS_HEADER*)img)->e_lfanew);
+        uint64_t lo = (uint64_t)img, hi = lo + nt->OptionalHeader.SizeOfImage;
+        const uint64_t* sp = (const uint64_t*)e->ContextRecord->Rsp;
+        int shown = 0;
+        for (int i = 0; i < 512 && shown < 16; i++)
+            if (sp[i] >= lo && sp[i] < hi) { host_log("  [rsp+%x] native.exe+%llx", i * 8, (unsigned long long)(sp[i] - lo)); shown++; }
+    }
+#endif
     void* fr[32];
     int n = RtlCaptureStackBackTrace(0, 32, fr, NULL);
     for (int i = 0; i < n; i++) {
