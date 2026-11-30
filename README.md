@@ -131,7 +131,8 @@ Here are the games used for Testing and some screenshots of the tool working
 
 Unreal Engine 2 is not in this table yet: the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
-sprites, clip planes and fog, but have not been verified against a retail build. See
+sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, but have not been
+verified against a retail build. See
 [Unreal Engine 2 games](#unreal-engine-2-games).
 
  <td align="center">
@@ -356,7 +357,7 @@ uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest mem
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
 uewtest gfx webgpu srgb      # the same on an sRGB swap chain (must not come out darker)
 uewtest gfx webgpu d3d9      # the Direct3D 9 version (32-bit, Shader Model 3)
-uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw)
+uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, a point list)
 uewtest isa --wasm           # ~1200 instruction forms on random inputs: real CPU vs recompiled, bit-exact
 uewtest web                  # game files over HTTP (raw and deflated, with and without Range) and saved progress
 uewtest net                  # real TCP, UDP, HTTPS (Schannel, libcurl-style checks, a full download) and hashing through WISP vs native
@@ -417,6 +418,22 @@ the same D3D9→WGSL translator as game shaders. It covers:
 - vertex fog (linear, exponential, exponential squared, range-based and radial) blended per pixel with the fog colour;
 - six user clip planes, and point sprites (expanded on the CPU into screen-aligned quads, because WebGPU has no
   point-list topology);
+- state blocks: `CreateStateBlock` (all, pixel or vertex state), recorded blocks (`BeginStateBlock`/`EndStateBlock`,
+  whose Set calls change only the block, as in D3D), `Capture` and `Apply`; D3D8's DWORD state-block tokens map onto
+  the same objects;
+- texture palettes: `P8` and `A8P8` textures keep their indices and are expanded through the current palette
+  (`SetPaletteEntries`, `SetCurrentTexturePalette`), again whenever a draw finds a different palette or a newer
+  version of it. `CheckDeviceFormat` still reports them unavailable, like the GPUs UE2 games were last patched for,
+  so engines keep their own conversion; a game that creates them anyway gets working textures;
+- the older D3D formats `R3G3B2`, `A8R3G3B2`, `X4R4G4B4`, `A4L4` and the bump formats `L6V5U5`, `X8L8V8U8`,
+  `V16U16` and `CxV8U8`, converted on upload where WebGPU has no match;
+- point lists without point sprites (sized by `D3DRS_POINTSIZE`, keeping the vertex's texture coordinates) and points
+  from pre-transformed `XYZRHW` vertices, both expanded into quads on the CPU like point sprites;
+- a depth buffer larger than the render target (D3D9 allows it, WebGPU does not): the pass gets a depth surface of the
+  target's size and format, kept with the real one, instead of being drawn without depth;
+- any `SetLight` index up to 127 (the first eight enabled lights are used, packed in index order), D3D's default light
+  for `LightEnable` on a light that was never set, and `SetSoftwareVertexProcessing` (accepted; the same pipeline runs);
+- D3D8's `D3DRS_ZBIAS` (UE2's decals), mapped to D3D9's `DEPTHBIAS` with d3d8to9's scale;
 - the existing alpha test, render state, sampler state, blending, depth/stencil and scissor handling.
 
 Generated shaders are cached by the shape of the state (declaration, texture stages, light types, blend mode), so
@@ -452,9 +469,10 @@ fixed-function path even if the ini still asks for shaders. The first fixed-func
 `[d3d9] fixed-function pipeline: generated vertex/pixel shaders …`; starting a 32-bit game also logs
 `[d3d8] Direct3D 8 compatibility layer ready`. If neither line appears, the game did not create a D3D8/D3D9 device.
 
-Still not implemented: RT patches (`D3DRS_PATCHEDGES`), paletted textures, state blocks and `D3DRS_SOFTWAREVERTEXPROCESSING`.
-User clip planes are tested per pixel against the world position instead of clipping geometry, and point sprites are
-flat screen-space quads, so they get the point's colour and texture coordinates but no per-pixel lighting. No retail
+Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices`, and
+point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
+skipped). User clip planes are tested per pixel against the world position instead of clipping geometry, and points
+are flat screen-space quads: they keep the vertex's colour and texture coordinates, but are not lit or skinned. No retail
 UE2 build has been used to verify these paths yet, so include a saved log with any UE2 bug report.
 
 ## Unreal Engine 3 games
@@ -492,8 +510,9 @@ so there is no separate mode to pick. What differs:
 - Hull/domain (tessellation) shaders are not supported; those draws are skipped.
 - Unreal Engine 2 support is experimental: the 64-bit Direct3D 9 fixed-function path and the 32-bit Direct3D 8
   compatibility layer implement lighting, hardware skinning, texture-coordinate generation and transforms,
-  cube/volume texture stages, point sprites, clip planes and fog, but have not been verified against a retail build.
-  RT patches, paletted textures and state blocks are still unimplemented.
+  cube/volume texture stages, point sprites and point lists, clip planes, fog, state blocks and texture palettes, but
+  have not been verified against a retail build. RT/N-patches, `ProcessVertices` and shader-drawn point lists are
+  still unimplemented.
 - Unreal Engine 3 support: Rocket League plays offline matches and Dishonored reaches its main menu. Other UE3 games
   haven't been tried and may stop at a call nothing tested has needed yet. The Direct3D 9 layer has no hardware shadow
   maps, so UE3 falls back to its colour shadow maps.

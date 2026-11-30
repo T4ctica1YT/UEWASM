@@ -39,8 +39,11 @@ static void argb(uint32_t c, float* f);
 
 /* ---------------------------------------------------------------- formats */
 
-enum { CVN = 0, CV_L8, CV_A8L8, CV_A8, CV_L16, CV_X1555, CV_A2R10G10B10, CV_X8B8G8R8 };
-enum { FF_RT = 1, FF_DS = 2, FF_SRGB = 4, FF_VTX = 8 };
+enum { CVN = 0, CV_L8, CV_A8L8, CV_A8, CV_L16, CV_X1555, CV_A2R10G10B10, CV_X8B8G8R8, CV_X4444, CV_R3G3B2, CV_A8R3G3B2, CV_A4L4,
+       CV_L6V5U5, CV_X8L8V8U8, CV_P8, CV_A8P8 };
+/* FF_PAL: paletted, expanded through the current texture palette (not advertised by CheckDeviceFormat, as on the
+   GPUs UE2 games were last patched for, so engines keep their own conversion; created textures still work) */
+enum { FF_RT = 1, FF_DS = 2, FF_SRGB = 4, FF_VTX = 8, FF_PAL = 16 };
 typedef struct { uint32_t d3d, dxgi, bpb, block, conv, flags, srgb; } Fmt;
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
@@ -51,6 +54,11 @@ static const Fmt FMTS[] = {
     { 24, 86, 2, 1, CV_X1555, 0, 0 },                             /* X1R5G5B5 */
     { 25, 86, 2, 1, CVN, 0, 0 },                                  /* A1R5G5B5 */
     { 26, 115, 2, 1, CVN, 0, 0 },                                 /* A4R4G4B4 */
+    { 27, 28, 1, 1, CV_R3G3B2, 0, 0 },                            /* R3G3B2 */
+    { 29, 28, 2, 1, CV_A8R3G3B2, 0, 0 },                          /* A8R3G3B2 */
+    { 30, 115, 2, 1, CV_X4444, 0, 0 },                            /* X4R4G4B4 */
+    { 40, 28, 2, 1, CV_A8P8, FF_PAL, 0 },                         /* A8P8 */
+    { 41, 28, 1, 1, CV_P8, FF_PAL, 0 },                           /* P8 */
     { 28, 28, 1, 1, CV_A8, 0, 0 },                                /* A8 */
     { 31, 24, 4, 1, CVN, FF_RT, 0 },                              /* A2B10G10R10 */
     { 32, 28, 4, 1, CVN, FF_RT | FF_SRGB, 29 },                   /* A8B8G8R8 */
@@ -60,8 +68,12 @@ static const Fmt FMTS[] = {
     { 36, 11, 8, 1, CVN, FF_RT | FF_VTX, 0 },                     /* A16B16G16R16 */
     { 50, 28, 1, 1, CV_L8, 0, 0 },                                /* L8 */
     { 51, 28, 2, 1, CV_A8L8, 0, 0 },                              /* A8L8 */
+    { 52, 28, 1, 1, CV_A4L4, 0, 0 },                              /* A4L4 */
     { 60, 51, 2, 1, CVN, 0, 0 },                                  /* V8U8 */
+    { 61, 31, 2, 1, CV_L6V5U5, 0, 0 },                            /* L6V5U5: bump UV plus luminance */
+    { 62, 31, 4, 1, CV_X8L8V8U8, 0, 0 },                          /* X8L8V8U8 */
     { 63, 31, 4, 1, CVN, 0, 0 },                                  /* Q8W8V8U8 */
+    { 64, 37, 4, 1, CVN, 0, 0 },                                  /* V16U16 */
     { 81, 28, 2, 1, CV_L16, 0, 0 },                               /* L16 */
     { 111, 54, 2, 1, CVN, FF_RT | FF_VTX, 0 },                    /* R16F */
     { 112, 34, 4, 1, CVN, FF_RT | FF_VTX, 0 },                    /* G16R16F */
@@ -69,6 +81,7 @@ static const Fmt FMTS[] = {
     { 114, 41, 4, 1, CVN, FF_RT | FF_VTX, 0 },                    /* R32F */
     { 115, 16, 8, 1, CVN, FF_RT | FF_VTX, 0 },                    /* G32R32F */
     { 116, 2, 16, 1, CVN, FF_RT | FF_VTX, 0 },                    /* A32B32G32R32F */
+    { 117, 51, 2, 1, CVN, 0, 0 },                                 /* CxV8U8 (z left to the shader) */
     { FOURCC('D', 'X', 'T', '1'), 71, 8, 4, CVN, FF_SRGB, 72 },
     { FOURCC('D', 'X', 'T', '2'), 74, 16, 4, CVN, FF_SRGB, 75 },
     { FOURCC('D', 'X', 'T', '3'), 74, 16, 4, CVN, FF_SRGB, 75 },
@@ -117,6 +130,11 @@ typedef struct D9 {
     /* textures */
     uint64_t* surfs;            /* surface objects, made on first use */
     GpuView* srv[2];            /* plain and sRGB */
+    /* paletted textures: the palette (and its version) the GPU copy was expanded with */
+    uint32_t pal_num, pal_gen;
+    int pal_valid;
+    /* depth surfaces: same-format stand-ins sized to smaller render targets (WebGPU wants equal sizes) */
+    struct D9* alias[4];
     int dead;
 } D9;
 
@@ -284,6 +302,8 @@ typedef struct {
 typedef struct { uint64_t obj; uint32_t type; int issued; } Query;
 
 #define NRS 256
+/* SetLight indices the device keeps (D3D9 allows any index; up to FFP_MAX_LIGHTS of them are enabled at a time) */
+#define DEV_LIGHTS 128
 static struct {
     uint64_t d3d, dev, sc, backbuf, autodepth;
     uint32_t bb_w, bb_h, bb_fmt, ds_fmt;
@@ -302,11 +322,14 @@ static struct {
     Decl* decl;
     Sh *vs, *ps;
     uint32_t fvf;
+    uint32_t cur_pal;               /* SetCurrentTexturePalette */
+    int swvp;                       /* SetSoftwareVertexProcessing: accepted, the same pipeline runs either way */
     float xf[512][16];              /* SetTransform: view=2, projection=3, texture0-7=16-23, world=256-511 */
     int xf_dirty;
     float material[17];             /* D3DMATERIAL9, used by the fixed-function path */
-    FfpLight light[FFP_MAX_LIGHTS]; /* SetLight, D3DLIGHT9 */
-    int light_on[FFP_MAX_LIGHTS];   /* LightEnable */
+    FfpLight light[DEV_LIGHTS];     /* SetLight, D3DLIGHT9 */
+    int light_on[DEV_LIGHTS];       /* LightEnable */
+    uint8_t light_set[DEV_LIGHTS];  /* SetLight was called (LightEnable on an unset light gives D3D's default light) */
     float clip_plane[6][4];         /* SetClipPlane, world space */
     uint64_t vcb, pcb;              /* constants in guest memory, D3D9_CB_VEC4S vec4s each */
     GpuRes *vcb_r, *pcb_r;
@@ -324,6 +347,36 @@ static struct {
 } S;
 
 #define UP_SIZE (4u << 20)
+
+/* state blocks: which items a block holds, and their values */
+typedef struct {
+    uint8_t rs[NRS], ss[21][14], tss[8][33], tex[21], stream[16], freq[16], xf[512];
+    uint8_t light[DEV_LIGHTS], light_on[DEV_LIGHTS], clip[6];
+    uint8_t vc[D3D9_CB_VEC4S], pc[D3D9_CB_VEC4S];     /* constant slots: c0-255, then i0-15 and b0-15 */
+    uint8_t ib, decl, fvf, vs, ps, material, vp, scissor, pal;
+} SbMask;
+typedef struct Sb {
+    uint64_t obj;
+    SbMask m;
+    uint32_t rs[NRS], ss[21][14], tss[8][33];
+    uint64_t tex[21], vb[16], ib;
+    uint32_t vb_off[16], vb_stride[16], vb_freq[16];
+    int32_t ib_base;
+    Decl* decl;
+    Sh *vs, *ps;
+    uint32_t fvf, cur_pal;
+    float xf[512][16], material[17], clip_plane[6][4];
+    FfpLight light[DEV_LIGHTS];
+    int light_on[DEV_LIGHTS];
+    uint8_t light_set[DEV_LIGHTS];
+    uint32_t vp[6];
+    int32_t scissor[4];
+    uint8_t vcb[D3D9_CB_VEC4S * 16], pcb[D3D9_CB_VEC4S * 16];
+    struct Sb* next;
+} Sb;
+static Sb* sb_live;     /* every state block, so released resources can be dropped from them */
+static Sb* rec;         /* the block being recorded between BeginStateBlock and EndStateBlock */
+#define REC(field) do { if (rec) rec->m.field = 1; } while (0)
 
 static void mat_identity(float* m)
 {
@@ -356,24 +409,8 @@ static void set_cb_extra(void)
     uint32_t tf = S.rs[60];
     p[4] = ((tf >> 16) & 0xFF) / 255.0f; p[5] = ((tf >> 8) & 0xFF) / 255.0f;
     p[6] = (tf & 0xFF) / 255.0f; p[7] = (tf >> 24) / 255.0f;
-    /* texture-stage constants at c240-c247 (D3DTSS_CONSTANT) */
-    float* sc = (float*)G2H(S.pcb + 16ull * 240);
-    for (int s = 0; s < 8; s++) {
-        uint32_t c = S.tss[s][32];
-        sc[4 * s] = ((c >> 16) & 0xFF) / 255.0f; sc[4 * s + 1] = ((c >> 8) & 0xFF) / 255.0f;
-        sc[4 * s + 2] = (c & 0xFF) / 255.0f; sc[4 * s + 3] = (c >> 24) / 255.0f;
-    }
-    /* material diffuse at c248 */
-    memcpy(G2H(S.pcb + 16ull * 248), S.material, 16);
-    /* screen-space transform for XYZRHW vertices at c254-c255 */
-    float* xf = (float*)G2H(S.vcb + 16ull * 254);
-    float w = f32of(S.vp[2]), h = f32of(S.vp[3]);
-    float z0 = f32of(S.vp[4]), z1 = f32of(S.vp[5]);
-    if (!(w > 0)) w = 1.0f;
-    if (!(h > 0)) h = 1.0f;
-    if (!(z1 > z0)) z1 = z0 + 1.0f;
-    xf[0] = 2.0f / w; xf[1] = -2.0f / h; xf[2] = 2.0f / (z1 - z0); xf[3] = 0.0f;
-    xf[4] = -1.0f; xf[5] = 1.0f; xf[6] = -2.0f * z0 / (z1 - z0) - 1.0f; xf[7] = 1.0f;
+    /* the fixed-function path's stage constants, material and screen transform live in its own buffers (update_ffp);
+       writing them here would overwrite a game shader's c240-c255 */
     S.pcb_dirty = 1;
     S.vcb_dirty = 1;
     S.ffp_dirty = 1;
@@ -406,6 +443,9 @@ static void update_ffp(void)
     float* v = (float*)G2H(S.fvcb);
     float* p = (float*)G2H(S.fpcb);
     float vp[16], mvp[16], it[16];
+    /* the half-pixel offset the translated vertex shader adds (as set_cb_extra does for game shaders) */
+    v[4 * D3D9_CB_EXTRA + 0] = S.vp[2] ? -1.0f / (float)S.vp[2] : 0.0f;
+    v[4 * D3D9_CB_EXTRA + 1] = S.vp[3] ? 1.0f / (float)S.vp[3] : 0.0f;
     mat_mul(S.xf[2], S.xf[3], vp);
     mat_mul(S.xf[256], vp, mvp);
     memcpy(v + 4 * FFP_VS_VIEWPROJ, vp, 64);
@@ -439,12 +479,14 @@ static void update_ffp(void)
     argb(S.rs[139], amb);
     memcpy(v + 4 * FFP_VS_AMBIENT, amb, 12);
     v[4 * FFP_VS_AMBIENT + 3] = S.rs[137] ? 1.0f : 0.0f;
-    /* lights */
+    /* lights: the enabled ones packed in index order, as ffp_state_from() hands them to the generator */
+    int on[FFP_MAX_LIGHTS], non = 0;
+    for (int i = 0; i < DEV_LIGHTS && non < FFP_MAX_LIGHTS; i++) if (S.light_on[i]) on[non++] = i;
     for (int i = 0; i < FFP_MAX_LIGHTS; i++) {
         float* c = v + 4 * (FFP_VS_LIGHTS + FFP_VS_LIGHT_STRIDE * i);
-        const FfpLight* L = &S.light[i];
         memset(c, 0, FFP_VS_LIGHT_STRIDE * 16);
-        if (!S.light_on[i]) continue;
+        if (i >= non) continue;
+        const FfpLight* L = &S.light[on[i]];
         for (int k = 0; k < 3; k++) {
             c[k] = L->diffuse[k]; c[4 + k] = L->specular[k]; c[8 + k] = L->ambient[k];
             c[12 + k] = L->position[k]; c[16 + k] = L->direction[k];
@@ -466,16 +508,19 @@ static void update_ffp(void)
     /* the vertex-blending palette: world matrices 0-95, three rows each */
     for (int i = 0; i < FFP_VS_PALETTE_MATRICES; i++)
         for (int k = 0; k < 3; k++) memcpy(v + 4 * (FFP_VS_PALETTE + 3 * i + k), S.xf[256 + i] + 4 * k, 16);
-    /* screen-space transform for XYZRHW vertices (c254-c255) */
-    float w = f32of(S.vp[2]), h = f32of(S.vp[3]);
+    /* screen-space transform for XYZRHW vertices (c254-c255): pixels to clip space within the viewport (X, Y, Width
+       and Height are integers in D3DVIEWPORT9, MinZ/MaxZ floats), and screen z back to the 0-1 range the viewport's
+       MinZ-MaxZ mapping then turns into the same depth */
+    float vx = (float)(int32_t)S.vp[0], vy = (float)(int32_t)S.vp[1];
+    float w = (float)S.vp[2], h = (float)S.vp[3];
     float z0 = f32of(S.vp[4]), z1 = f32of(S.vp[5]);
     if (!(w > 0)) w = 1.0f;
     if (!(h > 0)) h = 1.0f;
     if (!(z1 > z0)) z1 = z0 + 1.0f;
     v[4 * FFP_VS_SCREEN + 0] = 2.0f / w; v[4 * FFP_VS_SCREEN + 1] = -2.0f / h;
-    v[4 * FFP_VS_SCREEN + 2] = 2.0f / (z1 - z0); v[4 * FFP_VS_SCREEN + 3] = 0.0f;
-    v[4 * FFP_VS_SCREEN + 4] = -1.0f; v[4 * FFP_VS_SCREEN + 5] = 1.0f;
-    v[4 * FFP_VS_SCREEN + 6] = -2.0f * z0 / (z1 - z0) - 1.0f; v[4 * FFP_VS_SCREEN + 7] = 1.0f;
+    v[4 * FFP_VS_SCREEN + 2] = 1.0f / (z1 - z0); v[4 * FFP_VS_SCREEN + 3] = 0.0f;
+    v[4 * FFP_VS_SCREEN + 4] = -1.0f - 2.0f * vx / w; v[4 * FFP_VS_SCREEN + 5] = 1.0f + 2.0f * vy / h;
+    v[4 * FFP_VS_SCREEN + 6] = -z0 / (z1 - z0); v[4 * FFP_VS_SCREEN + 7] = 1.0f;
     /* pixel shader: stage constants, material, fog colour, alpha test and texture factor */
     for (int s = 0; s < 8; s++) argb(S.tss[s][32], p + 4 * (FFP_PS_STAGE + s));
     memcpy(p + 4 * FFP_PS_MATERIAL, S.material, 16);
@@ -513,9 +558,9 @@ static void default_state(void)
     S.rs[60] = 0xFFFFFFFF;
     S.rs[29] = 0;               /* SPECULARENABLE */
     S.rs[35] = 0;               /* FOGTABLEMODE */
-    S.rs[36] = f32of(0.0f);     /* FOGSTART */
-    S.rs[37] = f32of(1.0f);     /* FOGEND */
-    S.rs[38] = f32of(1.0f);     /* FOGDENSITY */
+    S.rs[36] = fbits(0.0f);     /* FOGSTART */
+    S.rs[37] = fbits(1.0f);     /* FOGEND */
+    S.rs[38] = fbits(1.0f);     /* FOGDENSITY */
     S.rs[136] = 1;              /* CLIPPING */
     S.rs[137] = 1;              /* LIGHTING */
     S.rs[140] = 0;              /* FOGVERTEXMODE */
@@ -528,14 +573,14 @@ static void default_state(void)
     S.rs[148] = 0;              /* EMISSIVEMATERIALSOURCE MATERIAL */
     S.rs[151] = 0;              /* VERTEXBLEND */
     S.rs[154] = 0x3F800000;     /* POINTSIZE 1.0 */
-    S.rs[155] = f32of(0.0f);    /* POINTSIZE_MIN */
+    S.rs[155] = fbits(0.0f);    /* POINTSIZE_MIN */
     S.rs[156] = 0;              /* POINTSPRITEENABLE */
     S.rs[157] = 0;              /* POINTSCALEENABLE */
-    S.rs[158] = f32of(1.0f);    /* POINTSCALE_A */
-    S.rs[159] = f32of(0.0f);    /* POINTSCALE_B */
-    S.rs[160] = f32of(0.0f);    /* POINTSCALE_C */
-    S.rs[166] = f32of(64.0f);   /* POINTSIZE_MAX */
-    S.rs[170] = f32of(0.0f);    /* TWEENFACTOR */
+    S.rs[158] = fbits(1.0f);    /* POINTSCALE_A */
+    S.rs[159] = fbits(0.0f);    /* POINTSCALE_B */
+    S.rs[160] = fbits(0.0f);    /* POINTSCALE_C */
+    S.rs[166] = fbits(256.0f);  /* POINTSIZE_MAX: the caps MaxPointSize */
+    S.rs[170] = fbits(0.0f);    /* TWEENFACTOR */
     S.rs[162] = 0xFFFFFFFF;     /* MULTISAMPLEMASK */
     S.rs[168] = S.rs[190] = S.rs[191] = S.rs[192] = 0xF;
     S.rs[171] = 1;              /* BLENDOP add */
@@ -561,8 +606,10 @@ static void default_state(void)
         S.tss[s][32] = 0xFFFFFFFF;          /* CONSTANT */
     }
     memset(S.light, 0, sizeof S.light);
-    for (int i = 0; i < FFP_MAX_LIGHTS; i++) S.light[i].falloff = 1.0f;
+    for (int i = 0; i < DEV_LIGHTS; i++) S.light[i].falloff = 1.0f;
     memset(S.light_on, 0, sizeof S.light_on);
+    memset(S.light_set, 0, sizeof S.light_set);
+    S.cur_pal = 0;
     memset(S.clip_plane, 0, sizeof S.clip_plane);
     for (int i = 0; i < 512; i++) mat_identity(S.xf[i]);
     S.xf_dirty = 1;
@@ -702,6 +749,11 @@ static void unbind(uint64_t o)
     if (S.ds == o) S.ds = 0;
     for (int i = 0; i < 16; i++) if (S.vb[i] == o) S.vb[i] = 0;
     if (S.ib == o) { S.ib = 0; S.ib_base = 0; }
+    for (Sb* b = sb_live; b; b = b->next) {
+        for (int i = 0; i < 21; i++) if (b->tex[i] == o) b->tex[i] = 0;
+        for (int i = 0; i < 16; i++) if (b->vb[i] == o) b->vb[i] = 0;
+        if (b->ib == o) { b->ib = 0; b->ib_base = 0; }
+    }
 }
 
 /* freed after the frame is submitted, once nothing references them (as d3d11.c does) */
@@ -722,6 +774,7 @@ static void free_d9(D9* t)
     for (int i = 0; i < 2; i++) { free_view(t->srv[i]); free_view(t->rtv[i]); }
     free_view(t->dsv);
     free_view(t->srv_sub);
+    for (int i = 0; i < 4; i++) if (t->alias[i]) free_d9(t->alias[i]);
     if (t->lock_raw) g_free(t->lock_raw);
     free(t->loff);
     if (t->surfs) {
@@ -806,6 +859,9 @@ static GpuRes* gres(D9* s, uint32_t* sub)
     return s->r;
 }
 
+/* the palette CV_P8/CV_A8P8 expand through (PALETTEENTRY: red, green, blue, flags used as alpha) */
+static const uint32_t* cv_pal;
+static uint8_t expand3(uint32_t v) { return (uint8_t)(v * 255 / 7); }
 static void convert_rows(const D9* t, const uint8_t* src, uint32_t src_pitch, uint8_t* dst, uint32_t dst_pitch, uint32_t w, uint32_t rows)
 {
     for (uint32_t y = 0; y < rows; y++) {
@@ -819,6 +875,34 @@ static void convert_rows(const D9* t, const uint8_t* src, uint32_t src_pitch, ui
             case CV_L16: d[4 * x] = d[4 * x + 1] = d[4 * x + 2] = s[2 * x + 1]; d[4 * x + 3] = 255; break;
             case CV_X8B8G8R8: memcpy(d + 4 * x, s + 4 * x, 3); d[4 * x + 3] = 255; break;
             case CV_X1555: { uint16_t v; memcpy(&v, s + 2 * x, 2); v |= 0x8000; memcpy(d + 2 * x, &v, 2); break; }
+            case CV_X4444: { uint16_t v; memcpy(&v, s + 2 * x, 2); v |= 0xF000; memcpy(d + 2 * x, &v, 2); break; }
+            case CV_R3G3B2: case CV_A8R3G3B2: {
+                uint8_t v = t->f->conv == CV_R3G3B2 ? s[x] : s[2 * x];
+                d[4 * x] = expand3(v >> 5); d[4 * x + 1] = expand3((v >> 2) & 7); d[4 * x + 2] = (uint8_t)((v & 3) * 85);
+                d[4 * x + 3] = t->f->conv == CV_R3G3B2 ? 255 : s[2 * x + 1];
+                break;
+            }
+            case CV_A4L4: d[4 * x] = d[4 * x + 1] = d[4 * x + 2] = (uint8_t)((s[x] & 15) * 17); d[4 * x + 3] = (uint8_t)((s[x] >> 4) * 17); break;
+            case CV_L6V5U5: {
+                /* to RGBA8 snorm: U and V are 5-bit signed, luminance 6-bit unsigned (kept positive) */
+                uint16_t v; memcpy(&v, s + 2 * x, 2);
+                int u5 = (int)(v & 31), v5 = (int)((v >> 5) & 31);
+                if (u5 > 15) u5 -= 32;
+                if (v5 > 15) v5 -= 32;
+                d[4 * x] = (uint8_t)(int8_t)(u5 * 127 / 15 < -127 ? -127 : u5 * 127 / 15);
+                d[4 * x + 1] = (uint8_t)(int8_t)(v5 * 127 / 15 < -127 ? -127 : v5 * 127 / 15);
+                d[4 * x + 2] = (uint8_t)((v >> 10) * 127 / 63);
+                d[4 * x + 3] = 127;
+                break;
+            }
+            case CV_X8L8V8U8: d[4 * x] = s[4 * x]; d[4 * x + 1] = s[4 * x + 1]; d[4 * x + 2] = s[4 * x + 2] >> 1; d[4 * x + 3] = 127; break;
+            case CV_P8: case CV_A8P8: {
+                uint8_t i = t->f->conv == CV_P8 ? s[x] : s[2 * x];
+                uint32_t e = cv_pal ? cv_pal[i] : 0xFF000000u | i * 0x010101u;
+                memcpy(d + 4 * x, &e, 4);
+                if (t->f->conv == CV_A8P8) d[4 * x + 3] = s[2 * x + 1];
+                break;
+            }
             case CV_A2R10G10B10: {
                 uint32_t v; memcpy(&v, s + 4 * x, 4);
                 v = (v & 0xC00FFC00u) | ((v >> 20) & 0x3FF) | ((v & 0x3FF) << 20);
@@ -828,6 +912,39 @@ static void convert_rows(const D9* t, const uint8_t* src, uint32_t src_pitch, ui
             }
         }
     }
+}
+
+/* paletted textures: the indices stay in the texture's lock memory, and the GPU copy is the expansion through the
+   palette that was current when it was made. A draw that finds a different current palette (or a newer version of
+   the same one) expands the texture again */
+static uint32_t* pal_get(uint32_t n, int make);
+static uint32_t pal_version(uint32_t n);
+static uint64_t sub_mem(D9* t, uint32_t face, uint32_t level);
+static void pal_upload_sub(D9* t, uint32_t face, uint32_t level)
+{
+    uint32_t w, h, d;
+    sub_dims(t, level, &w, &h, &d);
+    uint64_t src = sub_mem(t, face, level);
+    if (!src) return;
+    uint32_t pitch = d9_pitch(t, level), dp = w * 4;
+    uint64_t tmp = g_alloc((uint64_t)dp * h * d + 16);
+    if (!tmp) return;
+    for (uint32_t z = 0; z < d; z++)
+        convert_rows(t, G2H(src + (uint64_t)z * pitch * h), pitch, G2H(tmp + (uint64_t)z * dp * h), dp, w, h);
+    gpu->res_upload(t->r, face * t->levels + level, NULL, tmp, dp, dp * h);
+    g_free(tmp);
+}
+static int pal_stale(const D9* t) { return !t->pal_valid || t->pal_num != S.cur_pal || t->pal_gen != pal_version(S.cur_pal); }
+static void pal_refresh(D9* t)
+{
+    if (!t->r || !gpu->res_upload) return;
+    cv_pal = pal_get(S.cur_pal, 0);
+    for (uint32_t f = 0; f < t->faces; f++)
+        for (uint32_t l = 0; l < t->levels; l++) pal_upload_sub(t, f, l);
+    cv_pal = NULL;
+    t->pal_num = S.cur_pal;
+    t->pal_gen = pal_version(S.cur_pal);
+    t->pal_valid = 1;
 }
 
 /* uploads a rectangle of a texture level from guest memory in D3D9 layout (src: its top-left), converting if needed */
@@ -841,6 +958,20 @@ static void upload(D9* t, uint32_t face, uint32_t level, const uint32_t* rect, u
     if (x1 > w) x1 = w;
     if (y1 > h) y1 = h;
     if (x0 >= x1 || y0 >= y1) return;
+    if (t->f->flags & FF_PAL) {
+        /* keep the indices (an UpdateTexture/UpdateSurface source is someone else's memory), then expand */
+        uint64_t own = sub_mem(t, face, level);
+        if (!own) return;
+        uint32_t pitch = d9_pitch(t, level), bpp = t->f->bpb, n = (x1 - x0) * bpp, rows = y1 - y0;
+        uint64_t dst = own + (uint64_t)y0 * pitch + (uint64_t)x0 * bpp;
+        if (dst != src)
+            for (uint32_t z = 0; z < d; z++)
+                for (uint32_t y = 0; y < rows; y++)
+                    memmove(G2H(dst + (uint64_t)z * pitch * h + (uint64_t)y * pitch), G2H(src + (uint64_t)z * src_pitch * rows + (uint64_t)y * src_pitch), n);
+        if (pal_stale(t)) pal_refresh(t);
+        else { cv_pal = pal_get(S.cur_pal, 0); pal_upload_sub(t, face, level); cv_pal = NULL; }
+        return;
+    }
     uint32_t b = t->f->block;
     uint32_t sub = face * t->levels + level;
     int32_t box[6] = { (int32_t)x0, (int32_t)y0, 0, (int32_t)x1, (int32_t)y1, (int32_t)d };
@@ -848,7 +979,7 @@ static void upload(D9* t, uint32_t face, uint32_t level, const uint32_t* rect, u
     uint32_t rows = (y1 - y0 + b - 1) / b;
     if (t->f->conv) {
         uint32_t cw = x1 - x0;
-        uint32_t dbpp = t->f->conv == CV_X1555 ? 2 : 4;
+        uint32_t dbpp = t->f->conv == CV_X1555 || t->f->conv == CV_X4444 ? 2 : 4;
         uint32_t dp = cw * dbpp;
         uint64_t tmp = g_alloc((uint64_t)dp * rows * d + 16);
         if (!tmp) return;
@@ -994,7 +1125,7 @@ static void d3d_check_format(CPU* c)
     uint32_t usage = (uint32_t)ARG(5), rtype = (uint32_t)ARG(6), fmt = (uint32_t)ARG(7);
     const Fmt* f = fmt_of(fmt);
     uint32_t ok = D3D_OK;
-    if (!f) ok = D3DERR_NOTAVAILABLE;
+    if (!f || (f->flags & FF_PAL)) ok = D3DERR_NOTAVAILABLE;
     else if (f->flags & FF_DS) {
         /* depth formats only as depth surfaces: shaders can't read them back here */
         if (!(usage & 2) || rtype == 3) ok = D3DERR_NOTAVAILABLE;
@@ -1222,6 +1353,30 @@ static void upload_constants(void)
     if (S.pcb_dirty && gpu->res_upload) { gpu->res_upload(S.pcb_r, 0, NULL, S.pcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.pcb_dirty = 0; }
 }
 
+/* D3D9 lets a depth buffer be larger than the render target (UE2 renders its scripted and shadow textures with the
+   screen's depth buffer bound); WebGPU wants both the same size. Such passes get a depth surface of the target's size
+   and format, kept with the real one: its contents are its own, which is what a pass that clears depth first sees */
+static D9* make_res(int kind, uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
+static D9* ds_for(D9* ds, uint32_t w, uint32_t h)
+{
+    if (!ds || !w || (ds->w == w && ds->h == h)) return ds;
+    int free_slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (ds->alias[i] && ds->alias[i]->w == w && ds->alias[i]->h == h) return ds->alias[i];
+        if (!ds->alias[i] && free_slot < 0) free_slot = i;
+    }
+    static int said;
+    if (said++ < 4) host_log("[d3d9] depth buffer %ux%u bound with a %ux%u render target: using a matching %ux%u depth surface", ds->w, ds->h, w, h, w, h);
+    if (free_slot < 0) {
+        /* GPU work still in flight may use the existing ones, so none is replaced */
+        static int said_full;
+        if (said_full++ < 4) host_log("[d3d9] no depth surface for a %ux%u render target (four sizes in use): drawn without depth", w, h);
+        return NULL;
+    }
+    ds->alias[free_slot] = make_res(O_SURF, w, h, 1, 1, ds->usage, ds->fmt, POOL_DEFAULT);
+    return ds->alias[free_slot];
+}
+
 /* render targets and depth buffer into the context; 0 if nothing can be drawn */
 static int bind_targets(GpuCtx* x)
 {
@@ -1234,15 +1389,8 @@ static int bind_targets(GpuCtx* x)
         x->rtv[i] = surf_rtv(s, S.rs[194] != 0);
         if (!w) { w = s->w; h = s->h; }
     }
-    D9* ds = D(S.ds);
-    if (ds) {
-        /* D3D9 allows a depth buffer larger than the colour target; WebGPU wants them the same size */
-        if (!w || (ds->w == w && ds->h == h)) x->dsv = surf_dsv(ds);
-        else {
-            static int said;
-            if (said++ < 4) host_log("[d3d9] depth buffer %ux%u doesn't match render target %ux%u: drawn without depth", ds->w, ds->h, w, h);
-        }
-    }
+    D9* ds = ds_for(D(S.ds), w, h);
+    if (ds) x->dsv = surf_dsv(ds);
     return x->rtv[0] || x->dsv;
 }
 
@@ -1254,17 +1402,6 @@ static void bind_viewport(GpuCtx* x)
     x->nvp = 1;
     memcpy(x->scissor[0], S.scissor, sizeof S.scissor);
     x->nscissor = 1;
-}
-
-static void update_mvp(void)
-{
-    if (!S.xf_dirty) return;
-    float wv[16], mvp[16];
-    mat_mul(S.xf[256], S.xf[2], wv);
-    mat_mul(wv, S.xf[3], mvp);
-    memcpy(G2H(S.vcb + 16ull * 250), mvp, sizeof mvp);
-    S.xf_dirty = 0;
-    S.vcb_dirty = 1;
 }
 
 static int draw_setup(uint32_t* instances)
@@ -1284,7 +1421,6 @@ static int draw_setup(uint32_t* instances)
     }
     if (!bind_targets(x)) return 0;
     bind_viewport(x);
-    update_mvp();
     x->blend = blend_state();
     x->depth = depth_state();
     x->raster = raster_state();
@@ -1300,6 +1436,7 @@ static int draw_setup(uint32_t* instances)
     for (int i = 0; i < 16; i++) {
         D9* t = D(S.tex[i]);
         if (!t) continue;
+        if ((t->f->flags & FF_PAL) && t->kind != O_SURF && pal_stale(t)) pal_refresh(t);
         x->srv[SH_PS][i] = t->kind == O_SURF ? surf_srv(t) : tex_srv(t, S.ss[i][11] != 0);
         x->samp[SH_PS][i] = sampler_state(i);
     }
@@ -1333,7 +1470,8 @@ static int draw_setup(uint32_t* instances)
     x->ib_format = ib && ib->fmt == 102 ? 42 : 57;
     x->ib_offset = 0;
     upload_constants();
-    if (ffp) {
+    if (ffp && gpu->res_upload) {
+        /* the null renderer (native test builds) has no uploads */
         if (S.fvcb_dirty) { gpu->res_upload(S.fvcb_r, 0, NULL, S.fvcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fvcb_dirty = 0; }
         if (S.fpcb_dirty) { gpu->res_upload(S.fpcb_r, 0, NULL, S.fpcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fpcb_dirty = 0; }
     }
@@ -1435,9 +1573,9 @@ static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t ba
 static void do_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, int indexed, uint32_t instances)
 {
     if (type == 1) {
-        /* WebGPU has no point-list topology; point draws only work as sprites, which pt_draw expands on the CPU */
+        /* WebGPU has no point-list topology; fixed-function points are expanded on the CPU by pt_draw */
         static int said;
-        if (said++ < 4) host_log("[d3d9] point-list draw skipped: D3DRS_POINTSPRITEENABLE is off");
+        if (said++ < 4) host_log("[d3d9] point-list draw with a vertex or pixel shader skipped: only fixed-function points are expanded");
         return;
     }
     trace_draw(type, count, first, base, indexed);
@@ -1447,9 +1585,11 @@ static void do_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base,
 
 /* ---------------------------------------------------------------- point sprites */
 
-/* WebGPU has no point-list topology, so a point-sprite draw is expanded into screen-aligned quads on the CPU: each
-   point is transformed with the current world/view/projection matrices, sized from D3DRS_POINTSIZE (or the vertex's
-   PSIZE), and emitted as two triangles carrying the point's texture coordinates and colours. */
+/* WebGPU has no point-list topology, so a fixed-function point-list draw is expanded into screen-aligned quads on the
+   CPU: each point is transformed with the current world/view/projection matrices (or taken as is when the vertices
+   are already XYZRHW), sized from D3DRS_POINTSIZE (or the vertex's PSIZE, with point scaling), and emitted as two
+   triangles carrying the point's colour. Point sprites (D3DRS_POINTSPRITEENABLE) map each texture stage's 0-1 square
+   onto the quad; plain points keep the vertex's texture coordinates across it. */
 #define PT_STRIDE 84            /* XYZRHW float4, COLOR0 dword, TEXCOORD0-7 float2 */
 #define PT_BATCH 4096
 
@@ -1512,13 +1652,13 @@ static void pt_quad(uint8_t* out, float sx, float sy, float z, float hw, float h
 static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, uint64_t idxmem, int idx32,
                    const uint8_t* up, uint32_t up_stride)
 {
-    if (type != 1 || !count || !S.rs[156]) return 0;
+    if (type != 1 || !count) return 0;
     if (S.vs || S.ps || !S.decl) return 0;
     Decl* d = S.decl;
-    int has_pos = 0;
+    int has_pos = 0, rhw = 0, sprite = S.rs[156] != 0;
     for (uint32_t i = 0; i < d->n; i++) {
-        if (d->e[i].usage == 9) return 0;               /* already in screen space */
-        if (d->e[i].usage == 0) has_pos = 1;
+        if (d->e[i].usage == 9) rhw = 1;                /* already in screen space */
+        if (d->e[i].usage == 0 || d->e[i].usage == 9) has_pos = 1;
     }
     if (!has_pos) return 0;
     float vp[16], mvp[16], wv[16];
@@ -1531,7 +1671,7 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
     float vx = (float)(int32_t)S.vp[0], vy = (float)(int32_t)S.vp[1];
     float base_size = f32of(S.rs[154]), min_sz = f32of(S.rs[155]), max_sz = f32of(S.rs[166]);
     float sa = f32of(S.rs[158]), sb = f32of(S.rs[159]), sc = f32of(S.rs[160]);
-    int scaled = S.rs[157] != 0;
+    int scaled = S.rs[157] != 0 && !rhw;
     uint32_t batch = count < PT_BATCH ? count : PT_BATCH;
     uint64_t mem = g_alloc((uint64_t)batch * 6 * PT_STRIDE);
     if (!mem) return 1;
@@ -1551,6 +1691,7 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
             float psize = 0;
             int have_size = 0;
             memset(tc, 0, sizeof tc);
+            if (sprite) for (int t = 0; t < 8; t++) { tc[t][2] = 1.0f; tc[t][3] = 1.0f; }
             for (uint32_t k = 0; k < d->n; k++) {
                 const uint8_t* vp0;
                 if (up) vp0 = up + (uint64_t)vidx * up_stride;
@@ -1562,23 +1703,29 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
                 }
                 const uint8_t* p = vp0 + d->e[k].offset;
                 uint8_t us = d->e[k].usage, ix = d->e[k].index;
-                if (us == 0) pt_elem(p, d->e[k].type, pos);
+                if (us == 0 || us == 9) pt_elem(p, d->e[k].type, pos);
                 else if (us == 4) { float v[4]; pt_elem(p, d->e[k].type, v); psize = v[0]; have_size = 1; }
                 else if (us == 10 && ix == 0) pt_elem(p, d->e[k].type, col);
-                else if (us == 5 && ix < 8) {
+                else if (us == 5 && ix < 8 && !sprite) {
                     float v[4];
                     pt_elem(p, d->e[k].type, v);
-                    tc[ix][0] = v[0]; tc[ix][1] = v[1]; tc[ix][2] = v[0] + 1.0f; tc[ix][3] = v[1] + 1.0f;
+                    tc[ix][0] = tc[ix][2] = v[0]; tc[ix][1] = tc[ix][3] = v[1];
                 }
             }
-            float cx = pos[0] * mvp[0] + pos[1] * mvp[4] + pos[2] * mvp[8] + pos[3] * mvp[12];
-            float cy = pos[0] * mvp[1] + pos[1] * mvp[5] + pos[2] * mvp[9] + pos[3] * mvp[13];
-            float cz = pos[0] * mvp[2] + pos[1] * mvp[6] + pos[2] * mvp[10] + pos[3] * mvp[14];
-            float cw = pos[0] * mvp[3] + pos[1] * mvp[7] + pos[2] * mvp[11] + pos[3] * mvp[15];
-            if (cw <= 1e-6f) continue;
-            float sx = (cx / cw * 0.5f + 0.5f) * vw + vx;
-            float sy = (0.5f - cy / cw * 0.5f) * vh + vy;
-            float z = cz / cw * 0.5f + 0.5f;
+            float sx, sy, z;
+            if (rhw) {
+                sx = pos[0]; sy = pos[1]; z = pos[2];
+            } else {
+                float cx = pos[0] * mvp[0] + pos[1] * mvp[4] + pos[2] * mvp[8] + pos[3] * mvp[12];
+                float cy = pos[0] * mvp[1] + pos[1] * mvp[5] + pos[2] * mvp[9] + pos[3] * mvp[13];
+                float cz = pos[0] * mvp[2] + pos[1] * mvp[6] + pos[2] * mvp[10] + pos[3] * mvp[14];
+                float cw = pos[0] * mvp[3] + pos[1] * mvp[7] + pos[2] * mvp[11] + pos[3] * mvp[15];
+                if (cw <= 1e-6f) continue;
+                sx = (cx / cw * 0.5f + 0.5f) * vw + vx;
+                sy = (0.5f - cy / cw * 0.5f) * vh + vy;
+                /* D3D clip-space z already runs 0-1; the viewport maps it to MinZ-MaxZ */
+                z = f32of(S.vp[4]) + cz / cw * (f32of(S.vp[5]) - f32of(S.vp[4]));
+            }
             float sz = have_size ? psize : base_size;
             if (scaled) {
                 /* D3D9: size *= sqrt(1 / (A + B*De + C*De^2)), with De the distance from the eye */
@@ -1638,7 +1785,7 @@ static void dev_draw_indexed(CPU* c)
     uint32_t start = (uint32_t)ARG(6), prims = (uint32_t)ARG(7), inst;
     if (!prims) { RET(D3D_OK); return; }
     D9* ib0 = D(S.ib);
-    if (type == 1 && S.rs[156] && ib0) {
+    if (type == 1 && ib0) {
         int i32 = ib0->fmt == 102;
         if (pt_draw(type, prims, 0, base, lock_mem(ib0) + (uint64_t)start * (i32 ? 4 : 2), i32, NULL, 0)) { RET(D3D_OK); return; }
     }
@@ -1795,7 +1942,7 @@ static void ffp_state_from(FfpState* f, Decl* d)
     f->blend_indexed = S.rs[167] != 0;
     f->clip_planes = (int)(S.rs[152] & 0x3F);
     int n = 0;
-    for (int i = 0; i < FFP_MAX_LIGHTS; i++) if (S.light_on[i]) f->light[n++] = S.light[i];
+    for (int i = 0; i < DEV_LIGHTS && n < FFP_MAX_LIGHTS; i++) if (S.light_on[i]) f->light[n++] = S.light[i];
     f->nlights = n;
 }
 
@@ -1900,8 +2047,10 @@ static void builtin_clear(uint32_t flags, const float rgba[4], float z, uint32_t
     memcpy(pc, rgba, 16);
     pc[4 * D3D9_CB_EXTRA] = 8.0f;
     memset(G2H(B.vcb_m), 0, D3D9_CB_VEC4S * 16);
-    gpu->res_upload(B.vcb, 0, NULL, B.vcb_m, D3D9_CB_VEC4S * 16, 0);
-    gpu->res_upload(B.pcb, 0, NULL, B.pcb_m, D3D9_CB_VEC4S * 16, 0);
+    if (gpu->res_upload) {
+        gpu->res_upload(B.vcb, 0, NULL, B.vcb_m, D3D9_CB_VEC4S * 16, 0);
+        gpu->res_upload(B.pcb, 0, NULL, B.pcb_m, D3D9_CB_VEC4S * 16, 0);
+    }
     x.sh[SH_VS] = builtin_vs(0)->base;
     x.sh[SH_PS] = builtin_ps(0)->base;
     x.cb[SH_VS][0] = B.vcb; x.cb[SH_PS][0] = B.pcb;
@@ -1943,8 +2092,10 @@ static void builtin_stretch(D9* src, const int32_t* sr, D9* dst, const int32_t* 
     memset(pc, 0, 16);
     pc[4 * D3D9_CB_EXTRA] = 8.0f;
     memset(G2H(B.vcb_m), 0, D3D9_CB_VEC4S * 16);
-    gpu->res_upload(B.vcb, 0, NULL, B.vcb_m, D3D9_CB_VEC4S * 16, 0);
-    gpu->res_upload(B.pcb, 0, NULL, B.pcb_m, D3D9_CB_VEC4S * 16, 0);
+    if (gpu->res_upload) {
+        gpu->res_upload(B.vcb, 0, NULL, B.vcb_m, D3D9_CB_VEC4S * 16, 0);
+        gpu->res_upload(B.pcb, 0, NULL, B.pcb_m, D3D9_CB_VEC4S * 16, 0);
+    }
     x.sh[SH_VS] = builtin_vs(1)->base;
     x.sh[SH_PS] = builtin_ps(1)->base;
     x.cb[SH_VS][0] = B.vcb; x.cb[SH_PS][0] = B.pcb;
@@ -2268,7 +2419,8 @@ static void dev_clear(CPU* c)
     if (full) {
         if ((flags & 1) && gpu->clear_rtv)
             for (int i = 0; i < 4; i++) { D9* s = D(S.rt[i]); GpuView* v = s ? surf_rtv(s, S.rs[194] != 0) : NULL; if (v) gpu->clear_rtv(v, col); }
-        if ((flags & 6) && ds && gpu->clear_dsv) { GpuView* v = surf_dsv(ds); if (v) gpu->clear_dsv(v, (flags >> 1) & 3, z, (uint8_t)stencil); }
+        D9* dsr = ds && D(S.rt[0]) ? ds_for(ds, tw, th) : ds;
+        if ((flags & 6) && dsr && gpu->clear_dsv) { GpuView* v = surf_dsv(dsr); if (v) gpu->clear_dsv(v, (flags >> 1) & 3, z, (uint8_t)stencil); }
         RET(D3D_OK);
         return;
     }
@@ -2295,6 +2447,7 @@ static void dev_set_transform(CPU* c)
 {
     uint32_t st = (uint32_t)A2;
     if (st >= 512 || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    REC(xf[st]);
     memcpy(S.xf[st], G2H(A3), 16 * sizeof(float));
     S.xf_dirty = 1;
     S.ffp_dirty = 1;
@@ -2311,9 +2464,11 @@ static void dev_mult_transform(CPU* c)
 {
     uint32_t st = (uint32_t)A2;
     if (st >= 512 || !A3) { RET(D3DERR_INVALIDCALL); return; }
-    float m[16];
+    float m[16], r[16];
     memcpy(m, G2H(A3), sizeof m);
-    mat_mul(S.xf[st], m, S.xf[st]);
+    REC(xf[st]);
+    mat_mul(m, S.xf[st], r);        /* D3D9: pMatrix times the current matrix */
+    memcpy(S.xf[st], r, sizeof r);
     S.xf_dirty = 1;
     S.ffp_dirty = 1;
     RET(D3D_OK);
@@ -2321,9 +2476,16 @@ static void dev_mult_transform(CPU* c)
 static void dev_set_light(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
-    if (i >= FFP_MAX_LIGHTS || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    if (i >= DEV_LIGHTS || !A3) {
+        static int said;
+        if (A3 && said++ < 2) host_log("[d3d9] SetLight %u ignored: light indices above %d are not kept", i, DEV_LIGHTS - 1);
+        RET(i >= DEV_LIGHTS ? D3D_OK : D3DERR_INVALIDCALL);
+        return;
+    }
     uint64_t p = A3;
     FfpLight* L = &S.light[i];
+    REC(light[i]);
+    S.light_set[i] = 1;
     memset(L, 0, sizeof *L);
     L->type = (int)LD32(p + 0);
     for (int k = 0; k < 4; k++) {
@@ -2346,7 +2508,7 @@ static void dev_set_light(CPU* c)
 static void dev_get_light(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
-    if (i >= FFP_MAX_LIGHTS || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    if (i >= DEV_LIGHTS || !A3) { RET(D3DERR_INVALIDCALL); return; }
     uint64_t p = A3;
     const FfpLight* L = &S.light[i];
     ST32(p + 0, (uint32_t)L->type);
@@ -2369,7 +2531,19 @@ static void dev_get_light(CPU* c)
 static void dev_light_enable(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
-    if (i >= FFP_MAX_LIGHTS) { RET(D3DERR_INVALIDCALL); return; }
+    if (i >= DEV_LIGHTS) { RET(A3 ? D3DERR_INVALIDCALL : D3D_OK); return; }
+    if (A3 && !S.light_set[i]) {
+        /* D3D9: enabling a light that was never set gives a white directional light pointing down +z */
+        FfpLight* L = &S.light[i];
+        memset(L, 0, sizeof *L);
+        L->type = 3;
+        L->diffuse[0] = L->diffuse[1] = L->diffuse[2] = 1.0f;
+        L->direction[2] = 1.0f;
+        L->falloff = 1.0f;
+        S.light_set[i] = 1;
+        REC(light[i]);
+    }
+    REC(light_on[i]);
     S.light_on[i] = A3 ? 1 : 0;
     S.ffp_dirty = 1;
     RET(D3D_OK);
@@ -2377,7 +2551,7 @@ static void dev_light_enable(CPU* c)
 static void dev_get_light_enable(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
-    if (i >= FFP_MAX_LIGHTS || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    if (i >= DEV_LIGHTS || !A3) { RET(D3DERR_INVALIDCALL); return; }
     ST32(A3, (uint32_t)S.light_on[i]);
     RET(D3D_OK);
 }
@@ -2385,6 +2559,7 @@ static void dev_set_clip_plane(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
     if (i >= 6 || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    REC(clip[i]);
     memcpy(S.clip_plane[i], G2H(A3), 4 * sizeof(float));
     S.ffp_dirty = 1;
     RET(D3D_OK);
@@ -2398,16 +2573,17 @@ static void dev_get_clip_plane(CPU* c)
 }
 static void dev_set_material(CPU* c)
 {
-    if (A2) { memcpy(S.material, G2H(A2), 17 * sizeof(float)); set_cb_extra(); }
+    if (A2) { REC(material); memcpy(S.material, G2H(A2), 17 * sizeof(float)); set_cb_extra(); }
     RET(D3D_OK);
 }
 static void dev_get_material(CPU* c) { if (A2) memcpy(G2H(A2), S.material, 17 * sizeof(float)); RET(D3D_OK); }
-static void dev_set_viewport(CPU* c) { if (A2) { memcpy(S.vp, G2H(A2), 24); set_cb_extra(); } RET(D3D_OK); }
+static void dev_set_viewport(CPU* c) { if (A2) { REC(vp); memcpy(S.vp, G2H(A2), 24); set_cb_extra(); } RET(D3D_OK); }
 static void dev_get_viewport(CPU* c) { if (A2) memcpy(G2H(A2), S.vp, 24); RET(D3D_OK); }
 static void dev_set_rs(CPU* c)
 {
     uint32_t s = (uint32_t)A2;
     if (s < NRS) {
+        REC(rs[s]);
         S.rs[s] = (uint32_t)A3;
         if (s == 15 || s == 24 || s == 25 || s == 60) set_cb_extra();
         else S.ffp_dirty = 1;
@@ -2416,17 +2592,215 @@ static void dev_set_rs(CPU* c)
 }
 static void dev_get_rs(CPU* c) { uint32_t s = (uint32_t)A2; if (A3) ST32(A3, s < NRS ? S.rs[s] : 0); RET(D3D_OK); }
 
+/* ---------------------------------------------------------------- state blocks */
+
+/* D3DSBT_PIXELSTATE and D3DSBT_VERTEXSTATE render states (the D3D9 documentation's lists) */
+static const uint8_t SB_PIXEL_RS[] = { 7, 8, 9, 14, 15, 16, 19, 20, 23, 24, 25, 26, 27, 36, 37, 38, 52, 53, 54, 55, 56, 57, 58,
+                                       59, 60, 128, 129, 130, 131, 132, 133, 134, 135, 168, 171, 174, 175, 176, 185, 186, 187,
+                                       188, 189, 190, 191, 192, 193, 194, 195, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+                                       208, 209 };
+static const uint8_t SB_VERTEX_RS[] = { 22, 28, 29, 34, 35, 36, 37, 38, 48, 136, 137, 139, 140, 141, 142, 143, 145, 146, 147,
+                                        148, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 165, 166, 167,
+                                        170, 172, 173, 178, 179, 180, 181, 182, 183, 184 };
+
+static void sb_mask(SbMask* m, uint32_t type)
+{
+    memset(m, 0, sizeof *m);
+    if (type == 1) { memset(m, 1, sizeof *m); return; }     /* D3DSBT_ALL */
+    if (type == 2) {                                          /* D3DSBT_PIXELSTATE */
+        for (size_t i = 0; i < sizeof SB_PIXEL_RS; i++) m->rs[SB_PIXEL_RS[i]] = 1;
+        for (int s = 0; s < 8; s++) for (int t = 0; t < 33; t++) m->tss[s][t] = t != 11 && t != 24;
+        for (int s = 0; s < 16; s++) memset(m->ss[s], 1, sizeof m->ss[s]);
+        m->ps = 1;
+        memset(m->pc, 1, sizeof m->pc);
+    } else if (type == 3) {                                   /* D3DSBT_VERTEXSTATE */
+        for (size_t i = 0; i < sizeof SB_VERTEX_RS; i++) m->rs[SB_VERTEX_RS[i]] = 1;
+        for (int s = 0; s < 8; s++) m->tss[s][11] = m->tss[s][24] = 1;
+        for (int s = 0; s < 21; s++) m->ss[s][13] = 1;        /* DMAPOFFSET */
+        for (int s = 16; s < 21; s++) memset(m->ss[s], 1, sizeof m->ss[s]);
+        memset(m->light, 1, sizeof m->light);
+        memset(m->light_on, 1, sizeof m->light_on);
+        memset(m->freq, 1, sizeof m->freq);
+        memset(m->vc, 1, sizeof m->vc);
+        m->vs = m->decl = m->fvf = 1;
+    }
+}
+
+/* the device's current values of the block's items into the block */
+static void sb_capture(Sb* b)
+{
+    const SbMask* m = &b->m;
+    for (int i = 0; i < NRS; i++) if (m->rs[i]) b->rs[i] = S.rs[i];
+    for (int s = 0; s < 21; s++) for (int t = 0; t < 14; t++) if (m->ss[s][t]) b->ss[s][t] = S.ss[s][t];
+    for (int s = 0; s < 8; s++) for (int t = 0; t < 33; t++) if (m->tss[s][t]) b->tss[s][t] = S.tss[s][t];
+    for (int i = 0; i < 21; i++) if (m->tex[i]) b->tex[i] = S.tex[i];
+    for (int i = 0; i < 16; i++) {
+        if (m->stream[i]) { b->vb[i] = S.vb[i]; b->vb_off[i] = S.vb_off[i]; b->vb_stride[i] = S.vb_stride[i]; }
+        if (m->freq[i]) b->vb_freq[i] = S.vb_freq[i];
+    }
+    for (int i = 0; i < 512; i++) if (m->xf[i]) memcpy(b->xf[i], S.xf[i], sizeof b->xf[i]);
+    for (int i = 0; i < DEV_LIGHTS; i++) {
+        if (m->light[i]) { b->light[i] = S.light[i]; b->light_set[i] = S.light_set[i]; }
+        if (m->light_on[i]) b->light_on[i] = S.light_on[i];
+    }
+    for (int i = 0; i < 6; i++) if (m->clip[i]) memcpy(b->clip_plane[i], S.clip_plane[i], sizeof b->clip_plane[i]);
+    for (int i = 0; i < D3D9_CB_VEC4S; i++) {
+        if (m->vc[i]) memcpy(b->vcb + 16 * i, G2H(S.vcb + 16ull * i), 16);
+        if (m->pc[i]) memcpy(b->pcb + 16 * i, G2H(S.pcb + 16ull * i), 16);
+    }
+    if (m->ib) { b->ib = S.ib; b->ib_base = S.ib_base; }
+    if (m->decl) b->decl = S.decl;
+    if (m->fvf) b->fvf = S.fvf;
+    if (m->vs) b->vs = S.vs;
+    if (m->ps) b->ps = S.ps;
+    if (m->material) memcpy(b->material, S.material, sizeof b->material);
+    if (m->vp) memcpy(b->vp, S.vp, sizeof b->vp);
+    if (m->scissor) memcpy(b->scissor, S.scissor, sizeof b->scissor);
+    if (m->pal) b->cur_pal = S.cur_pal;
+}
+
+/* the block's items onto the device */
+static void sb_apply(const Sb* b)
+{
+    const SbMask* m = &b->m;
+    for (int i = 0; i < NRS; i++) if (m->rs[i]) S.rs[i] = b->rs[i];
+    for (int s = 0; s < 21; s++) for (int t = 0; t < 14; t++) if (m->ss[s][t]) S.ss[s][t] = b->ss[s][t];
+    for (int s = 0; s < 8; s++) for (int t = 0; t < 33; t++) if (m->tss[s][t]) S.tss[s][t] = b->tss[s][t];
+    for (int i = 0; i < 21; i++) if (m->tex[i]) S.tex[i] = b->tex[i];
+    for (int i = 0; i < 16; i++) {
+        if (m->stream[i]) { S.vb[i] = b->vb[i]; S.vb_off[i] = b->vb_off[i]; S.vb_stride[i] = b->vb_stride[i]; }
+        if (m->freq[i]) S.vb_freq[i] = b->vb_freq[i];
+    }
+    for (int i = 0; i < 512; i++) if (m->xf[i]) memcpy(S.xf[i], b->xf[i], sizeof b->xf[i]);
+    for (int i = 0; i < DEV_LIGHTS; i++) {
+        if (m->light[i]) { S.light[i] = b->light[i]; S.light_set[i] = b->light_set[i]; }
+        if (m->light_on[i]) S.light_on[i] = b->light_on[i];
+    }
+    for (int i = 0; i < 6; i++) if (m->clip[i]) memcpy(S.clip_plane[i], b->clip_plane[i], sizeof b->clip_plane[i]);
+    for (int i = 0; i < D3D9_CB_VEC4S; i++) {
+        if (m->vc[i]) memcpy(G2H(S.vcb + 16ull * i), b->vcb + 16 * i, 16);
+        if (m->pc[i]) memcpy(G2H(S.pcb + 16ull * i), b->pcb + 16 * i, 16);
+    }
+    if (m->ib) { S.ib = b->ib; S.ib_base = b->ib_base; }
+    if (m->decl) S.decl = b->decl;
+    if (m->fvf) S.fvf = b->fvf;
+    if (m->vs) S.vs = b->vs;
+    if (m->ps) S.ps = b->ps;
+    if (m->material) memcpy(S.material, b->material, sizeof S.material);
+    if (m->vp) memcpy(S.vp, b->vp, sizeof S.vp);
+    if (m->scissor) memcpy(S.scissor, b->scissor, sizeof S.scissor);
+    if (m->pal) S.cur_pal = b->cur_pal;
+    S.xf_dirty = S.ffp_dirty = 1;
+    S.vcb_dirty = S.pcb_dirty = 1;
+    set_cb_extra();
+}
+
+static void sb_link(Sb* b)
+{
+    b->obj = com_new(&K_SB, b, 0);
+    b->next = sb_live;
+    sb_live = b;
+}
+static void sb_zero(uint64_t o)
+{
+    Sb* b = com_host(o);
+    if (b) {
+        for (Sb** p = &sb_live; *p; p = &(*p)->next) if (*p == b) { *p = b->next; break; }
+        free(b);
+    }
+    com_free(o);
+}
+static void sb_capture_m(CPU* c) { Sb* b = com_host(THIS); if (b) sb_capture(b); RET(D3D_OK); }
+static void sb_apply_m(CPU* c) { Sb* b = com_host(THIS); if (b) sb_apply(b); RET(D3D_OK); }
+
 static void dev_state_block(CPU* c)
 {
-    static int said;
-    if (said++ < 2) host_log("[d3d9] state blocks are not implemented (capture and apply do nothing)");
-    STP(A3, com_new(&K_SB, NULL, 0));
+    uint32_t type = (uint32_t)A2;
+    if (!A3 || type < 1 || type > 3) { RET(D3DERR_INVALIDCALL); return; }
+    Sb* b = calloc(1, sizeof *b);
+    if (!b) { RET(0x8007000Eu); return; }
+    sb_mask(&b->m, type);
+    sb_capture(b);
+    sb_link(b);
+    STP(A3, b->obj);
     RET(D3D_OK);
 }
-static void dev_end_state_block(CPU* c) { STP(A2, com_new(&K_SB, NULL, 0)); RET(D3D_OK); }
+
+/* recording: the Set calls between Begin and End change only the block. They run against the device as usual and mark
+   what they touched; EndStateBlock copies the touched values into the block and puts the device back as it was */
+static Sb* rec_saved;
+static void dev_begin_state_block(CPU* c)
+{
+    if (rec) { RET(D3DERR_INVALIDCALL); return; }
+    rec_saved = calloc(1, sizeof *rec_saved);
+    Sb* b = calloc(1, sizeof *b);
+    if (!rec_saved || !b) { free(rec_saved); free(b); rec_saved = NULL; RET(0x8007000Eu); return; }
+    sb_mask(&rec_saved->m, 1);
+    sb_capture(rec_saved);
+    rec = b;
+    RET(D3D_OK);
+}
+static void dev_end_state_block(CPU* c)
+{
+    if (!rec || !A2) { RET(D3DERR_INVALIDCALL); return; }
+    Sb* b = rec;
+    rec = NULL;
+    sb_capture(b);
+    sb_apply(rec_saved);
+    free(rec_saved);
+    rec_saved = NULL;
+    sb_link(b);
+    STP(A2, b->obj);
+    RET(D3D_OK);
+}
+
+/* ---------------------------------------------------------------- texture palettes (P8, A8P8) */
+
+static uint32_t (*pal_tab)[256];
+static uint32_t* pal_ver;
+static uint32_t pal_n, pal_counter;
+static uint32_t* pal_get(uint32_t n, int make)
+{
+    if (n < pal_n) return pal_tab[n];
+    if (!make || n >= 65536) return NULL;
+    uint32_t nn = (n | 63) + 1;
+    uint32_t (*t)[256] = realloc(pal_tab, (size_t)nn * sizeof *t);
+    if (!t) return NULL;
+    pal_tab = t;
+    uint32_t* v = realloc(pal_ver, (size_t)nn * sizeof *v);
+    if (!v) return NULL;
+    pal_ver = v;
+    memset(pal_tab + pal_n, 0, (size_t)(nn - pal_n) * sizeof *pal_tab);
+    memset(pal_ver + pal_n, 0, (size_t)(nn - pal_n) * sizeof *pal_ver);
+    pal_n = nn;
+    return pal_tab[n];
+}
+static uint32_t pal_version(uint32_t n) { return n < pal_n ? pal_ver[n] : 0; }
+
+static void dev_set_palette(CPU* c)
+{
+    uint32_t n = (uint32_t)A2;
+    uint32_t* p = pal_get(n, 1);
+    if (!p || !A3) { RET(D3DERR_INVALIDCALL); return; }
+    memcpy(p, G2H(A3), 256 * 4);
+    pal_ver[n] = ++pal_counter;
+    RET(D3D_OK);
+}
+static void dev_get_palette(CPU* c)
+{
+    const uint32_t* p = pal_get((uint32_t)A2, 0);
+    if (!A3) { RET(D3DERR_INVALIDCALL); return; }
+    if (p) memcpy(G2H(A3), p, 256 * 4);
+    else memset(G2H(A3), 0, 256 * 4);
+    RET(D3D_OK);
+}
+static void dev_set_cur_palette(CPU* c) { REC(pal); S.cur_pal = (uint32_t)A2; RET(D3D_OK); }
+static void dev_get_cur_palette(CPU* c) { if (A2) ST32(A2, S.cur_pal); RET(A2 ? D3D_OK : D3DERR_INVALIDCALL); }
+static void dev_set_swvp(CPU* c) { S.swvp = A2 != 0; RET(D3D_OK); }
+static void dev_get_swvp(CPU* c) { RET((uint64_t)S.swvp); }
 
 static void dev_get_texture(CPU* c) { int s = samp_slot((uint32_t)A2); uint64_t o = s >= 0 ? S.tex[s] : 0; STP(A3, addref(o)); RET(D3D_OK); }
-static void dev_set_texture(CPU* c) { int s = samp_slot((uint32_t)A2); if (s >= 0) { S.tex[s] = A3; S.ffp_dirty = 1; } RET(D3D_OK); }
+static void dev_set_texture(CPU* c) { int s = samp_slot((uint32_t)A2); if (s >= 0) { REC(tex[s]); S.tex[s] = A3; S.ffp_dirty = 1; } RET(D3D_OK); }
 static void dev_get_tss(CPU* c)
 {
     uint32_t s = (uint32_t)A2, ty = (uint32_t)A3;
@@ -2437,6 +2811,7 @@ static void dev_set_tss(CPU* c)
 {
     uint32_t s = (uint32_t)A2, ty = (uint32_t)A3;
     if (s < 8 && ty < 33) {
+        REC(tss[s][ty]);
         S.tss[s][ty] = (uint32_t)A4;
         set_cb_extra();
     }
@@ -2453,11 +2828,11 @@ static void dev_set_ss(CPU* c)
 {
     int s = samp_slot((uint32_t)A2);
     uint32_t ty = (uint32_t)A3;
-    if (s >= 0 && ty < 14) S.ss[s][ty] = (uint32_t)A4;
+    if (s >= 0 && ty < 14) { REC(ss[s][ty]); S.ss[s][ty] = (uint32_t)A4; }
     RET(D3D_OK);
 }
 static void dev_validate(CPU* c) { if (A2) ST32(A2, 1); RET(D3D_OK); }
-static void dev_set_scissor(CPU* c) { if (A2) memcpy(S.scissor, G2H(A2), 16); RET(D3D_OK); }
+static void dev_set_scissor(CPU* c) { if (A2) { REC(scissor); memcpy(S.scissor, G2H(A2), 16); } RET(D3D_OK); }
 static void dev_get_scissor(CPU* c) { if (A2) memcpy(G2H(A2), S.scissor, 16); RET(D3D_OK); }
 
 /* vertex declarations, from elements or from an FVF code */
@@ -2480,7 +2855,7 @@ static void dev_create_decl(CPU* c)
     STP(A3, d->obj);
     RET(D3D_OK);
 }
-static void dev_set_decl(CPU* c) { S.decl = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
+static void dev_set_decl(CPU* c) { REC(decl); S.decl = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
 static void dev_get_decl(CPU* c) { uint64_t o = S.decl ? S.decl->obj : 0; if (o) ST32(o + 8, LD32(o + 8) + 1); STP(A2, o); RET(D3D_OK); }
 
 static void dev_set_fvf(CPU* c)
@@ -2489,6 +2864,8 @@ static void dev_set_fvf(CPU* c)
     static int n;
     uint32_t f = (uint32_t)A2;
     uint32_t indexed = (S.rs[167] & 1) || (f & 0x1000);   /* INDEXEDVERTEXBLENDENABLE, or D3DFVF_LASTBETA_UBYTE4 */
+    REC(fvf);
+    if (f) REC(decl);
     S.fvf = f;
     if (!f) { RET(D3D_OK); return; }
     for (int i = 0; i < n; i++) if (cache[i].fvf == f && cache[i].indexed == indexed) { S.decl = cache[i].d; RET(D3D_OK); return; }
@@ -2551,8 +2928,8 @@ static void make_shader_obj(CPU* c, int ps)
 }
 static void dev_create_vs(CPU* c) { make_shader_obj(c, 0); }
 static void dev_create_ps(CPU* c) { make_shader_obj(c, 1); }
-static void dev_set_vs(CPU* c) { S.vs = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
-static void dev_set_ps(CPU* c) { S.ps = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
+static void dev_set_vs(CPU* c) { REC(vs); S.vs = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
+static void dev_set_ps(CPU* c) { REC(ps); S.ps = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
 static void dev_get_vs(CPU* c) { uint64_t o = S.vs ? S.vs->obj : 0; if (o) ST32(o + 8, LD32(o + 8) + 1); STP(A2, o); RET(D3D_OK); }
 static void dev_get_ps(CPU* c) { uint64_t o = S.ps ? S.ps->obj : 0; if (o) ST32(o + 8, LD32(o + 8) + 1); STP(A2, o); RET(D3D_OK); }
 
@@ -2566,6 +2943,7 @@ static void consts(CPU* c, int ps, int kind, int set)
     if (start + n > lim) n = lim - start;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t slot = cb + 16ull * (base + start + i);
+        if (set && rec) { if (ps) rec->m.pc[base + start + i] = 1; else rec->m.vc[base + start + i] = 1; }
         if (kind == 2) { if (set) ST32(slot, LD32(data + 4ull * i)); else ST32(data + 4ull * i, LD32(slot)); }
         else if (set) memcpy(G2H(slot), G2H(data + 16ull * i), 16);
         else memcpy(G2H(data + 16ull * i), G2H(slot), 16);
@@ -2590,6 +2968,7 @@ static void dev_set_stream(CPU* c)
 {
     uint32_t i = (uint32_t)A2;
     if (i >= 16) { RET(D3DERR_INVALIDCALL); return; }
+    REC(stream[i]);
     S.vb[i] = A3; S.vb_off[i] = (uint32_t)A4; S.vb_stride[i] = (uint32_t)ARG(5);
     RET(D3D_OK);
 }
@@ -2601,9 +2980,9 @@ static void dev_get_stream(CPU* c)
     if (ARG(5)) ST32(ARG(5), S.vb_stride[i]);
     RET(D3D_OK);
 }
-static void dev_set_freq(CPU* c) { uint32_t i = (uint32_t)A2; if (i < 16) S.vb_freq[i] = (uint32_t)A3; RET(D3D_OK); }
+static void dev_set_freq(CPU* c) { uint32_t i = (uint32_t)A2; if (i < 16) { REC(freq[i]); S.vb_freq[i] = (uint32_t)A3; } RET(D3D_OK); }
 static void dev_get_freq(CPU* c) { uint32_t i = (uint32_t)A2; if (A3) ST32(A3, i < 16 ? S.vb_freq[i] : 1); RET(D3D_OK); }
-static void dev_set_indices(CPU* c) { S.ib = A2; S.ib_base = (int32_t)A3; RET(D3D_OK); }
+static void dev_set_indices(CPU* c) { REC(ib); S.ib = A2; S.ib_base = (int32_t)A3; RET(D3D_OK); }
 static void dev_get_indices(CPU* c) { STP(A2, addref(S.ib)); RET(D3D_OK); }
 static void dev_invalid(CPU* c) { RET(D3DERR_INVALIDCALL); }
 
@@ -2826,12 +3205,12 @@ static void setup(void)
     SET(K_Dev, 49, dev_set_material); SET(K_Dev, 50, dev_get_material);
     SET(K_Dev, 51, dev_set_light); SET(K_Dev, 52, dev_get_light); SET(K_Dev, 53, dev_light_enable); SET(K_Dev, 54, dev_get_light_enable);
     SET(K_Dev, 55, dev_set_clip_plane); SET(K_Dev, 56, dev_get_clip_plane);
-    SET(K_Dev, 57, dev_set_rs); SET(K_Dev, 58, dev_get_rs); SET(K_Dev, 59, dev_state_block); SET(K_Dev, 60, dev_ok);
+    SET(K_Dev, 57, dev_set_rs); SET(K_Dev, 58, dev_get_rs); SET(K_Dev, 59, dev_state_block); SET(K_Dev, 60, dev_begin_state_block);
     SET(K_Dev, 61, dev_end_state_block); SET(K_Dev, 62, dev_ok); SET(K_Dev, 63, dev_ok); SET(K_Dev, 64, dev_get_texture);
     SET(K_Dev, 65, dev_set_texture); SET(K_Dev, 66, dev_get_tss); SET(K_Dev, 67, dev_set_tss); SET(K_Dev, 68, dev_get_ss);
     SET(K_Dev, 69, dev_set_ss); SET(K_Dev, 70, dev_validate);
-    for (int i = 71; i <= 74; i++) SET(K_Dev, i, dev_ok);
-    SET(K_Dev, 75, dev_set_scissor); SET(K_Dev, 76, dev_get_scissor); SET(K_Dev, 77, dev_ok); SET(K_Dev, 78, dev_zero);
+    SET(K_Dev, 71, dev_set_palette); SET(K_Dev, 72, dev_get_palette); SET(K_Dev, 73, dev_set_cur_palette); SET(K_Dev, 74, dev_get_cur_palette);
+    SET(K_Dev, 75, dev_set_scissor); SET(K_Dev, 76, dev_get_scissor); SET(K_Dev, 77, dev_set_swvp); SET(K_Dev, 78, dev_get_swvp);
     SET(K_Dev, 79, dev_ok); SET(K_Dev, 80, dev_zero); SET(K_Dev, 81, dev_draw); SET(K_Dev, 82, dev_draw_indexed);
     SET(K_Dev, 83, dev_draw_up); SET(K_Dev, 84, dev_draw_indexed_up); SET(K_Dev, 85, dev_invalid); SET(K_Dev, 86, dev_create_decl);
     SET(K_Dev, 87, dev_set_decl); SET(K_Dev, 88, dev_get_decl); SET(K_Dev, 89, dev_set_fvf); SET(K_Dev, 90, dev_get_fvf);
@@ -2866,7 +3245,8 @@ static void setup(void)
     SET(K_Query, 6, q_issue); SET(K_Query, 7, q_data);
     slots(&K_SC, "3116242222"); SET(K_SC, 3, dev_present); SET(K_SC, 4, dev_ok); SET(K_SC, 5, sc_backbuffer); SET(K_SC, 6, sc_raster);
     SET(K_SC, 7, sc_mode); SET(K_SC, 8, child_device); SET(K_SC, 9, sc_params);
-    slots(&K_SB, "311211"); SET(K_SB, 3, child_device); SET(K_SB, 4, dev_ok); SET(K_SB, 5, dev_ok);
+    slots(&K_SB, "311211"); SET(K_SB, 3, child_device); SET(K_SB, 4, sb_capture_m); SET(K_SB, 5, sb_apply_m);
+    K_SB.on_zero = sb_zero;
 
     S.d3d = com_new(&K_D3D, NULL, 0);
     S.dev = com_new(&K_Dev, NULL, 0);

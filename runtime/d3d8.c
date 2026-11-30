@@ -10,6 +10,7 @@
 
 #include "com.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,20 +564,97 @@ static void d8_dev_light_enable(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_cal
 static void d8_dev_get_light_enable(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 54, a, 2)); }
 static void d8_dev_set_clip_plane(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 55, a, 2)); }
 static void d8_dev_get_clip_plane(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 56, a, 2)); }
+/* D3DRS_ZBIAS (0-16, larger draws nearer: UE2's decals) becomes D3D9's DEPTHBIAS with d3d8to9's scale */
+#define ZBIAS_SCALE (-0.000005f)
 static void d8_dev_set_rs(CPU* c)
 {
-    uint32_t s = (uint32_t)A2;
+    uint32_t s = (uint32_t)A2, v = (uint32_t)A3;
     if (s == 40) s = 176;           /* EDGEANTIALIAS -> ANTIALIASEDLINEENABLE */
-    uint64_t a[2] = { s, A3 };
+    if (s == 47) {
+        float b = (float)v * ZBIAS_SCALE;
+        memcpy(&v, &b, 4);
+        s = 195;
+    }
+    uint64_t a[2] = { s, v };
     RET(d9_call(d8_hidden(THIS), 57, a, 2));
 }
-static void d8_dev_get_rs(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 58, a, 2)); }
-static void d8_dev_begin_state(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_end_state(CPU* c) { if (A2) ST32(A2, 1); RET(D3D_OK); }
-static void d8_dev_apply_state(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_capture_state(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_delete_state(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_create_state(CPU* c) { if (A3) ST32(A3, 1); RET(D3D_OK); }
+static void d8_dev_get_rs(CPU* c)
+{
+    uint32_t s = (uint32_t)A2;
+    if (s == 47) {
+        /* read back from DEPTHBIAS, so recorded and applied state blocks report it as the device holds it */
+        uint64_t out = g_alloc(4);
+        if (!A3 || !out) { g_free(out); RET(D3DERR_INVALIDCALL); return; }
+        uint64_t a[2] = { 195, out };
+        uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 58, a, 2);
+        uint32_t u = LD32(out);
+        float b;
+        memcpy(&b, &u, 4);
+        g_free(out);
+        ST32(A3, (uint32_t)lrintf(b / ZBIAS_SCALE));
+        RET(hr);
+        return;
+    }
+    if (s == 40) s = 176;
+    uint64_t a[2] = { s, A3 };
+    RET(d9_call(d8_hidden(THIS), 58, a, 2));
+}
+/* D3D8 state blocks are DWORD tokens; each names a D3D9 state block object (token = index + 1) */
+static uint64_t G_sb[1024];
+static uint32_t sb_token(uint64_t o)
+{
+    for (uint32_t i = 0; i < 1024; i++) if (!G_sb[i]) { G_sb[i] = o; return i + 1; }
+    d9_release(o);
+    return 0;
+}
+static uint64_t sb_obj(uint32_t token) { return token && token <= 1024 ? G_sb[token - 1] : 0; }
+static uint32_t sb_from_out(uint32_t hr, uint64_t out)
+{
+    uint64_t o = hr == D3D_OK ? LD32(out) : 0;
+    return o ? sb_token(o) : 0;
+}
+static void d8_dev_begin_state(CPU* c) { RET(d9_call(d8_hidden(THIS), 60, NULL, 0)); }
+static void d8_dev_end_state(CPU* c)
+{
+    uint64_t out = g_alloc(8);
+    if (!out) { RET(0x8007000Eu); return; }
+    ST64(out, 0);
+    uint64_t a[1] = { out };
+    uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 61, a, 1);
+    uint32_t t = sb_from_out(hr, out);
+    g_free(out);
+    if (A2) ST32(A2, t);
+    RET(hr == D3D_OK && !t ? 0x8007000Eu : hr);
+}
+static void d8_dev_create_state(CPU* c)
+{
+    uint64_t out = g_alloc(8);
+    if (!out) { RET(0x8007000Eu); return; }
+    ST64(out, 0);
+    uint64_t a[2] = { A2, out };
+    uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 59, a, 2);
+    uint32_t t = sb_from_out(hr, out);
+    g_free(out);
+    if (A3) ST32(A3, t);
+    RET(hr == D3D_OK && !t ? 0x8007000Eu : hr);
+}
+static void d8_sb_method(CPU* c, int slot)
+{
+    uint64_t o = sb_obj((uint32_t)A2);
+    if (!o) { RET(D3DERR_INVALIDCALL); return; }
+    RET(d9_call(o, slot, NULL, 0));
+}
+static void d8_dev_apply_state(CPU* c) { d8_sb_method(c, 5); }
+static void d8_dev_capture_state(CPU* c) { d8_sb_method(c, 4); }
+static void d8_dev_delete_state(CPU* c)
+{
+    uint32_t t = (uint32_t)A2;
+    uint64_t o = sb_obj(t);
+    if (!o) { RET(D3DERR_INVALIDCALL); return; }
+    G_sb[t - 1] = 0;
+    d9_release(o);
+    RET(D3D_OK);
+}
 static void d8_dev_set_clip_status(CPU* c) { (void)c; RET(D3D_OK); }
 static void d8_dev_get_clip_status(CPU* c) { if (A2) memset(G2H(A2), 0, 8); RET(D3D_OK); }
 
@@ -637,10 +715,10 @@ static void d8_dev_set_tss(CPU* c)
 }
 static void d8_dev_validate(CPU* c) { uint64_t a[1] = { A2 }; RET(d9_call(d8_hidden(THIS), 70, a, 1)); }
 static void d8_dev_get_info(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_set_palette(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_get_palette(CPU* c) { if (A3) memset(G2H(A3), 0, 256 * 4); RET(D3D_OK); }
-static void d8_dev_set_palette_num(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_get_palette_num(CPU* c) { if (A2) ST32(A2, 0); RET(D3D_OK); }
+static void d8_dev_set_palette(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 71, a, 2)); }
+static void d8_dev_get_palette(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 72, a, 2)); }
+static void d8_dev_set_palette_num(CPU* c) { uint64_t a[1] = { A2 }; RET(d9_call(d8_hidden(THIS), 73, a, 1)); }
+static void d8_dev_get_palette_num(CPU* c) { uint64_t a[1] = { A2 }; RET(d9_call(d8_hidden(THIS), 74, a, 1)); }
 
 static void d8_dev_draw(CPU* c)
 {
@@ -764,13 +842,13 @@ static void d8_dev_create_vs(CPU* c)
         uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 91, a, 2);
         hidden = LD32(o);
         g_free(o);
-        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); }
+        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); return; }
     } else {
         if (!A2) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
         uint8_t* elems = (uint8_t*)calloc(64, 8);
         if (!elems) { ST32(out, 0); RET(0x8007000Eu); return; }
         uint32_t n = 0;
-        if (!parse_decl(A2, elems, &n, toks, &ntoks)) { free(elems); ST32(out, 0); RET(D3DERR_INVALIDCALL); }
+        if (!parse_decl(A2, elems, &n, toks, &ntoks)) { free(elems); ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
         uint64_t ep = g_alloc(64 * 8);
         if (!ep) { free(elems); ST32(out, 0); RET(0x8007000Eu); return; }
         memcpy(G2H(ep), elems, 64 * 8);
@@ -783,11 +861,11 @@ static void d8_dev_create_vs(CPU* c)
         hidden = LD32(o);
         g_free(ep);
         g_free(o);
-        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); }
+        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); return; }
         kind = 0;
     }
     uint32_t h = new_sh(kind, hidden);
-    if (!h) { ST32(out, 0); RET(D3DERR_INVALIDCALL); }
+    if (!h) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
     if (kind == 0) {
         Sh8* s = find_sh(h);
         s->ndecl = ntoks;
@@ -806,9 +884,10 @@ static void d8_dev_set_vs(CPU* c)
         uint64_t a[1] = { h };
         G_cur_vs = h;
         RET(d9_call(d8_hidden(THIS), 89, a, 1));
+        return;
     }
     Sh8* s = find_sh(h);
-    if (!s || s->kind == 2) { RET(D3DERR_INVALIDCALL); }
+    if (!s || s->kind == 2) { RET(D3DERR_INVALIDCALL); return; }
     if (s->kind == 0) {
         uint64_t z[1] = { 0 };
         d9_call(d8_hidden(THIS), 92, z, 1);      /* a declaration replaces a shader */
@@ -844,7 +923,7 @@ static void d8_dev_set_stream(CPU* c)
 static void d8_dev_get_stream(CPU* c)
 {
     uint64_t out = g_alloc(4), stride = g_alloc(4);
-    if (!out || !stride) { g_free(out); g_free(stride); RET(0x8007000Eu); }
+    if (!out || !stride) { g_free(out); g_free(stride); RET(0x8007000Eu); return; }
     ST32(out, 0); ST32(stride, 0);
     uint64_t a[4] = { A2, out, 0, stride };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 101, a, 4);
@@ -893,9 +972,9 @@ static void d8_dev_create_ps(CPU* c)
 static void d8_dev_set_ps(CPU* c)
 {
     uint32_t h = (uint32_t)A2;
-    if (!h) { G_cur_ps = 0; RET(d9_call(d8_hidden(THIS), 107, NULL, 0)); }
+    if (!h) { G_cur_ps = 0; RET(d9_call(d8_hidden(THIS), 107, NULL, 0)); return; }
     Sh8* s = find_sh(h);
-    if (!s || s->kind != 2) { RET(D3DERR_INVALIDCALL); }
+    if (!s || s->kind != 2) { RET(D3DERR_INVALIDCALL); return; }
     uint64_t a[1] = { s->hidden };
     G_cur_ps = h;
     RET(d9_call(d8_hidden(THIS), 107, a, 1));
@@ -1135,6 +1214,7 @@ HLE(Direct3DCreate8)
     if (G_d3d) {
         ST32(G_d3d + 8, LD32(G_d3d + 8) + 1);
         RET(G_d3d);
+        return;
     }
     d3d9_ensure();
     CPU c9;
