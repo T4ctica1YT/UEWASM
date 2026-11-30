@@ -1854,6 +1854,171 @@ static void dev_draw_indexed_up(CPU* c)
     RET(D3D_OK);
 }
 
+/* ---------------------------------------------------------------- ProcessVertices */
+
+/* bytes of each D3DDECLTYPE */
+static const uint8_t DECL_SIZE[17] = { 4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8 };
+static uint32_t decl_stride(const Decl* d, uint32_t stream)
+{
+    uint32_t s = 0;
+    for (uint32_t i = 0; i < d->n; i++)
+        if (d->e[i].stream == stream && d->e[i].type < 17 && d->e[i].offset + DECL_SIZE[d->e[i].type] > s) s = d->e[i].offset + DECL_SIZE[d->e[i].type];
+    return s;
+}
+static uint32_t pack_argb(const float* c)
+{
+    uint32_t v = 0;
+    for (int k = 0; k < 4; k++) {
+        float x = c[k] < 0 ? 0 : c[k] > 1 ? 1 : c[k];
+        uint32_t b = (uint32_t)(x * 255.0f + 0.5f);
+        v |= b << (k == 3 ? 24 : 16 - 8 * k);
+    }
+    return v;
+}
+
+/* fixed-function lighting of one vertex on the CPU (world space): emissive, global and per-light ambient, and each
+   enabled light's diffuse with range, attenuation and spot cone; specular is left to the vertex's own colour */
+static void pv_light(const float* wp, const float* wn, const float* vc0, const float* vc1, int has0, int has1, float* out)
+{
+    /* D3DMCS_MATERIAL / COLOR1 / COLOR2 per term when D3DRS_COLORVERTEX is on */
+    int cv = S.rs[141] != 0;
+#define PICK(n, mat) (cv && (S.rs[n] & 3) == 1 && has0 ? vc0 : cv && (S.rs[n] & 3) == 2 && has1 ? vc1 : (mat))
+    const float* dif = PICK(145, S.material);
+    const float* amb = PICK(147, S.material + 4);
+    const float* emi = PICK(148, S.material + 12);
+#undef PICK
+    float ga[4];
+    argb(S.rs[139], ga);
+    for (int k = 0; k < 3; k++) out[k] = emi[k] + amb[k] * ga[k];
+    out[3] = dif[3];
+    float nl = sqrtf(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+    float n[3] = { 0, 0, 0 };
+    if (nl > 1e-9f) for (int k = 0; k < 3; k++) n[k] = wn[k] / nl;
+    for (int i = 0; i < DEV_LIGHTS; i++) {
+        if (!S.light_on[i]) continue;
+        const FfpLight* L = &S.light[i];
+        float ldir[3], att = 1.0f;
+        if (L->type == 3) {
+            float dl = sqrtf(L->direction[0] * L->direction[0] + L->direction[1] * L->direction[1] + L->direction[2] * L->direction[2]);
+            if (dl < 1e-9f) continue;
+            for (int k = 0; k < 3; k++) ldir[k] = -L->direction[k] / dl;
+        } else {
+            float d[3] = { L->position[0] - wp[0], L->position[1] - wp[1], L->position[2] - wp[2] };
+            float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (L->range > 0 && dist > L->range) continue;
+            if (dist < 1e-9f) dist = 1e-9f;
+            for (int k = 0; k < 3; k++) ldir[k] = d[k] / dist;
+            float den = L->atten[0] + L->atten[1] * dist + L->atten[2] * dist * dist;
+            att = den > 1e-9f ? 1.0f / den : 1.0f;
+            if (L->type == 2) {
+                float dl = sqrtf(L->direction[0] * L->direction[0] + L->direction[1] * L->direction[1] + L->direction[2] * L->direction[2]);
+                float rho = dl > 1e-9f ? -(ldir[0] * L->direction[0] + ldir[1] * L->direction[1] + ldir[2] * L->direction[2]) / dl : 1.0f;
+                float ct = cosf(L->theta * 0.5f), cp = cosf(L->phi * 0.5f);
+                if (rho <= cp) continue;
+                if (rho < ct && ct > cp) att *= powf((rho - cp) / (ct - cp), L->falloff > 0 ? L->falloff : 1.0f);
+            }
+        }
+        float ndl = n[0] * ldir[0] + n[1] * ldir[1] + n[2] * ldir[2];
+        if (ndl < 0) ndl = 0;
+        for (int k = 0; k < 3; k++) out[k] += att * (L->ambient[k] * amb[k] + L->diffuse[k] * dif[k] * ndl);
+    }
+}
+
+static Decl* fvf_decl(uint32_t f, int indexed);
+static void dev_process_vertices(CPU* c)
+{
+    uint32_t src0 = (uint32_t)A2, dst0 = (uint32_t)A3, count = (uint32_t)A4, flags = (uint32_t)ARG(7);
+    D9* dst = D(ARG(5));
+    Decl* sd = S.decl;
+    Decl* dd = ARG(6) ? (Decl*)com_host(ARG(6)) : dst ? fvf_decl(dst->fvf, 0) : NULL;
+    if (!dst || dst->kind != O_VB || !sd || !dd) { RET(D3DERR_INVALIDCALL); return; }
+    if (S.vs) {
+        static int said;
+        if (said++ < 2) host_log("[d3d9] ProcessVertices with a vertex shader is not emulated");
+        RET(D3DERR_INVALIDCALL);
+        return;
+    }
+    uint32_t dstride = decl_stride(dd, 0);
+    if (!dstride || (uint64_t)(dst0 + count) * dstride > dst->w) { RET(D3DERR_INVALIDCALL); return; }
+    float vp[16], mvp[16], it[16];
+    mat_mul(S.xf[2], S.xf[3], vp);
+    mat_mul(S.xf[256], vp, mvp);
+    mat_inv_transpose(S.xf[256], it);
+    const float* W = S.xf[256];
+    float vx = (float)(int32_t)S.vp[0], vy = (float)(int32_t)S.vp[1], vw = (float)S.vp[2], vh = (float)S.vp[3];
+    float z0 = f32of(S.vp[4]), z1 = f32of(S.vp[5]);
+    int lighting = S.rs[137] != 0, copy = !(flags & 1);     /* D3DPV_DONOTCOPYDATA */
+    uint8_t* out = (uint8_t*)G2H(lock_mem(dst));
+    for (uint32_t i = 0; i < count; i++) {
+        float pos[4] = { 0, 0, 0, 1 }, nrm[3] = { 0, 0, 0 }, col[2][4] = { { 1, 1, 1, 1 }, { 0, 0, 0, 0 } }, tc[8][4];
+        int rhw = 0, has_n = 0, has_c[2] = { 0, 0 };
+        memset(tc, 0, sizeof tc);
+        for (uint32_t k = 0; k < sd->n; k++) {
+            uint32_t st = sd->e[k].stream & 15;
+            D9* vb = D(S.vb[st]);
+            if (!vb || !S.vb_stride[st]) continue;
+            const uint8_t* p = (const uint8_t*)G2H(lock_mem(vb) + S.vb_off[st] + (uint64_t)(src0 + i) * S.vb_stride[st] + sd->e[k].offset);
+            uint8_t us = sd->e[k].usage, ix = sd->e[k].index;
+            float v[4];
+            pt_elem(p, sd->e[k].type, v);
+            if (us == 0 && ix == 0) { pos[0] = v[0]; pos[1] = v[1]; pos[2] = v[2]; }
+            else if (us == 9) { memcpy(pos, v, 16); rhw = 1; }
+            else if (us == 3 && ix == 0) { memcpy(nrm, v, 12); has_n = 1; }
+            else if (us == 10 && ix < 2) { memcpy(col[ix], v, 16); has_c[ix] = 1; }
+            else if (us == 5 && ix < 8) memcpy(tc[ix], v, 16);
+        }
+        float sx, sy, sz, srhw;
+        if (rhw) { sx = pos[0]; sy = pos[1]; sz = pos[2]; srhw = pos[3]; }
+        else {
+            float cx = pos[0] * mvp[0] + pos[1] * mvp[4] + pos[2] * mvp[8] + mvp[12];
+            float cy = pos[0] * mvp[1] + pos[1] * mvp[5] + pos[2] * mvp[9] + mvp[13];
+            float cz = pos[0] * mvp[2] + pos[1] * mvp[6] + pos[2] * mvp[10] + mvp[14];
+            float cw = pos[0] * mvp[3] + pos[1] * mvp[7] + pos[2] * mvp[11] + mvp[15];
+            srhw = fabsf(cw) > 1e-12f ? 1.0f / cw : 0.0f;
+            sx = vx + (1.0f + cx * srhw) * vw * 0.5f;
+            sy = vy + (1.0f - cy * srhw) * vh * 0.5f;
+            sz = z0 + cz * srhw * (z1 - z0);
+        }
+        float lit[4];
+        int do_light = lighting && !rhw && has_n;
+        if (do_light) {
+            float wp[3], wn[3];
+            for (int k = 0; k < 3; k++) {
+                wp[k] = pos[0] * W[k] + pos[1] * W[4 + k] + pos[2] * W[8 + k] + W[12 + k];
+                wn[k] = nrm[0] * it[k * 4] + nrm[1] * it[k * 4 + 1] + nrm[2] * it[k * 4 + 2];
+            }
+            pv_light(wp, wn, col[0], col[1], has_c[0], has_c[1], lit);
+        } else if (lighting && !rhw) {
+            /* lighting on but no normals: D3D gives the material's emissive and ambient terms only */
+            float ga[4];
+            argb(S.rs[139], ga);
+            for (int k = 0; k < 3; k++) lit[k] = S.material[12 + k] + S.material[4 + k] * ga[k];
+            lit[3] = S.material[3];
+            do_light = 1;
+        }
+        uint8_t* o = out + (uint64_t)(dst0 + i) * dstride;
+        for (uint32_t k = 0; k < dd->n; k++) {
+            uint8_t us = dd->e[k].usage, ix = dd->e[k].index, ty = dd->e[k].type;
+            uint8_t* q = o + dd->e[k].offset;
+            if (dd->e[k].stream) continue;
+            if (us == 9 || (us == 0 && ix == 0)) {
+                float f4[4] = { sx, sy, sz, srhw };
+                memcpy(q, f4, ty == 3 ? 16 : 12);
+            } else if (us == 10 && ix < 2 && ty == 4) {
+                if (ix == 0 && do_light) { uint32_t v = pack_argb(lit); memcpy(q, &v, 4); }
+                else if (copy || do_light) { uint32_t v = pack_argb(col[ix]); memcpy(q, &v, 4); }
+            } else if (us == 5 && ix < 8 && ty <= 3 && copy) {
+                memcpy(q, tc[ix], 4u * (ty + 1));
+            }
+        }
+    }
+    uint32_t lo = dst0 * dstride, hi = (dst0 + count) * dstride;
+    if (dst->lock_hi <= dst->lock_lo) { dst->lock_lo = lo; dst->lock_hi = hi; }
+    else { if (lo < dst->lock_lo) dst->lock_lo = lo; if (hi > dst->lock_hi) dst->lock_hi = hi; }
+    flush_buffer(dst);
+    RET(D3D_OK);
+}
+
 /* ---------------------------------------------------------------- built-in draws: clears of part of a target, scaled copies */
 
 /* hand-assembled vs_3_0 / ps_3_0:
@@ -2858,17 +3023,12 @@ static void dev_create_decl(CPU* c)
 static void dev_set_decl(CPU* c) { REC(decl); S.decl = A2 ? com_host(A2) : NULL; RET(D3D_OK); }
 static void dev_get_decl(CPU* c) { uint64_t o = S.decl ? S.decl->obj : 0; if (o) ST32(o + 8, LD32(o + 8) + 1); STP(A2, o); RET(D3D_OK); }
 
-static void dev_set_fvf(CPU* c)
+/* the declaration an FVF code describes (cached; shared by SetFVF and ProcessVertices' destination format) */
+static Decl* fvf_decl(uint32_t f, int indexed)
 {
     static struct { uint32_t fvf, indexed; Decl* d; } cache[64];
     static int n;
-    uint32_t f = (uint32_t)A2;
-    uint32_t indexed = (S.rs[167] & 1) || (f & 0x1000);   /* INDEXEDVERTEXBLENDENABLE, or D3DFVF_LASTBETA_UBYTE4 */
-    REC(fvf);
-    if (f) REC(decl);
-    S.fvf = f;
-    if (!f) { RET(D3D_OK); return; }
-    for (int i = 0; i < n; i++) if (cache[i].fvf == f && cache[i].indexed == indexed) { S.decl = cache[i].d; RET(D3D_OK); return; }
+    for (int i = 0; i < n; i++) if (cache[i].fvf == f && cache[i].indexed == (uint32_t)indexed) return cache[i].d;
     Decl* d = new_decl();
     ST32(d->obj + 8, 1000000);
     uint16_t off = 0;
@@ -2897,8 +3057,17 @@ static void dev_set_fvf(CPU* c)
         EL(ty[k], 5, i, sz[k]);
     }
 #undef EL
-    if (n < 64) { cache[n].fvf = f; cache[n].indexed = indexed; cache[n].d = d; n++; }
-    S.decl = d;
+    if (n < 64) { cache[n].fvf = f; cache[n].indexed = (uint32_t)indexed; cache[n].d = d; n++; }
+    return d;
+}
+static void dev_set_fvf(CPU* c)
+{
+    uint32_t f = (uint32_t)A2;
+    int indexed = (S.rs[167] & 1) || (f & 0x1000);   /* INDEXEDVERTEXBLENDENABLE, or D3DFVF_LASTBETA_UBYTE4 */
+    REC(fvf);
+    if (f) REC(decl);
+    S.fvf = f;
+    if (f) S.decl = fvf_decl(f, indexed);
     RET(D3D_OK);
 }
 static void dev_get_fvf(CPU* c) { if (A2) ST32(A2, S.fvf); RET(D3D_OK); }
@@ -3212,7 +3381,7 @@ static void setup(void)
     SET(K_Dev, 71, dev_set_palette); SET(K_Dev, 72, dev_get_palette); SET(K_Dev, 73, dev_set_cur_palette); SET(K_Dev, 74, dev_get_cur_palette);
     SET(K_Dev, 75, dev_set_scissor); SET(K_Dev, 76, dev_get_scissor); SET(K_Dev, 77, dev_set_swvp); SET(K_Dev, 78, dev_get_swvp);
     SET(K_Dev, 79, dev_ok); SET(K_Dev, 80, dev_zero); SET(K_Dev, 81, dev_draw); SET(K_Dev, 82, dev_draw_indexed);
-    SET(K_Dev, 83, dev_draw_up); SET(K_Dev, 84, dev_draw_indexed_up); SET(K_Dev, 85, dev_invalid); SET(K_Dev, 86, dev_create_decl);
+    SET(K_Dev, 83, dev_draw_up); SET(K_Dev, 84, dev_draw_indexed_up); SET(K_Dev, 85, dev_process_vertices); SET(K_Dev, 86, dev_create_decl);
     SET(K_Dev, 87, dev_set_decl); SET(K_Dev, 88, dev_get_decl); SET(K_Dev, 89, dev_set_fvf); SET(K_Dev, 90, dev_get_fvf);
     SET(K_Dev, 91, dev_create_vs); SET(K_Dev, 92, dev_set_vs); SET(K_Dev, 93, dev_get_vs);
     SET(K_Dev, 94, vsf); SET(K_Dev, 95, vsfg); SET(K_Dev, 96, vsi); SET(K_Dev, 97, vsig); SET(K_Dev, 98, vsb); SET(K_Dev, 99, vsbg);
