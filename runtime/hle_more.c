@@ -803,12 +803,74 @@ HLE(MapVirtualKeyExW) { hle_MapVirtualKeyW(c); }
 HLE(MapVirtualKeyExA) { hle_MapVirtualKeyW(c); }
 HLE(ToUnicodeEx) { hle_ToUnicode(c); }
 HLE(XInputGetKeystroke) { RET(4306); }   /* ERROR_EMPTY: no queued pad keystrokes */
-/* winmm joysticks: none plugged in (pads come through XInput) */
+/* winmm joysticks (UE1/UE2's WinDrv reads its joystick this way): the browser's gamepads 0-3 as joysticks 0-3, laid
+   out the way Windows presents an Xbox controller. Joystick 0 always answers (centred until a pad appears: the browser
+   only reveals a pad after it is touched, later than games look); 1-3 only while connected. */
+int pad_get(int i, uint16_t* buttons, uint8_t* triggers, int16_t* sticks);
+static int joy_read(uint32_t id, uint32_t axes[6], uint32_t* btns, uint32_t* pov)
+{
+    uint16_t b = 0;
+    uint8_t t[2] = { 0, 0 };
+    int16_t s[4] = { 0, 0, 0, 0 };
+    if (id >= 4) return 0;
+    if (!pad_get((int)id, &b, t, s) && id) return 0;
+    axes[0] = (uint32_t)(s[0] + 32768);                         /* X: left stick */
+    axes[1] = (uint32_t)(32767 - s[1]);                         /* Y: down is positive */
+    axes[2] = (uint32_t)(32767 + (t[0] - t[1]) * 128);          /* Z: left trigger up, right trigger down, as Windows does */
+    axes[3] = (uint32_t)(32767 - s[3]);                         /* R: right stick Y */
+    axes[4] = (uint32_t)(s[2] + 32768);                         /* U: right stick X */
+    axes[5] = 32767;
+    static const uint16_t map[10] = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80 };   /* A B X Y LB RB Back Start LS RS */
+    *btns = 0;
+    for (int i = 0; i < 10; i++) if (b & map[i]) *btns |= 1u << i;
+    int up = b & 1, down = (b >> 1) & 1, left = (b >> 2) & 1, right = (b >> 3) & 1;
+    int dx = right - left, dy = down - up;
+    static const uint32_t dirs[3][3] = { { 31500, 0, 4500 }, { 27000, 0xFFFF, 9000 }, { 22500, 18000, 13500 } };
+    *pov = dirs[dy + 1][dx + 1];
+    return 1;
+}
 HLE(joyGetNumDevs) { RET(16); }
-HLE(joyGetPosEx) { RET(167); }   /* JOYERR_UNPLUGGED */
-HLE(joyGetPos) { RET(167); }
-HLE(joyGetDevCapsW) { RET(167); }
-HLE(joyGetDevCapsA) { RET(167); }
+HLE(joyGetPosEx)
+{
+    uint32_t ax[6], btn, pov;
+    if (!A2 || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }   /* JOYERR_UNPLUGGED */
+    for (int i = 0; i < 6; i++) ST32(A2 + 8 + 4ull * i, ax[i]);
+    ST32(A2 + 32, btn);
+    uint32_t n = 0;
+    for (uint32_t v = btn; v; v &= v - 1) n++;
+    ST32(A2 + 36, n);
+    ST32(A2 + 40, pov);
+    RET(0);
+}
+HLE(joyGetPos)
+{
+    uint32_t ax[6], btn, pov;
+    if (!A2 || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }
+    ST32(A2, ax[0]); ST32(A2 + 4, ax[1]); ST32(A2 + 8, ax[2]); ST32(A2 + 12, btn & 15);
+    RET(0);
+}
+/* JOYCAPS: ids, product name, axis ranges, buttons, polling periods, R/U/V ranges, caps, axes, buttons, registry key */
+static void joy_caps(CPU* c, int wide)
+{
+    uint32_t ax[6], btn, pov;
+    uint64_t p = A2;
+    if (!p || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }
+    uint32_t nb = wide ? 64 : 32, size = wide ? 728 : 404;
+    if ((uint32_t)A3 && (uint32_t)A3 < size) size = (uint32_t)A3;
+    memset(G2H(p), 0, size);
+    ST16(p, 0x045E); ST16(p + 2, 0x028E);                    /* Microsoft, Xbox 360 controller */
+    if (wide) utf8_to_wstr("Web Gamepad", p + 4, 32); else strcpy((char*)G2H(p + 4), "Web Gamepad");
+    uint64_t q = p + 4 + nb;
+    ST32(q + 4, 65535); ST32(q + 12, 65535); ST32(q + 20, 65535);     /* X, Y, Z: 0-65535 */
+    ST32(q + 24, 10);                                                 /* buttons */
+    ST32(q + 28, 10); ST32(q + 32, 1000);                             /* polling period, ms */
+    ST32(q + 40, 65535); ST32(q + 48, 65535); ST32(q + 56, 65535);    /* R, U, V */
+    ST32(q + 60, 0x01 | 0x02 | 0x04 | 0x10 | 0x40);                   /* JOYCAPS_HASZ | HASR | HASU | HASPOV | POVCTS */
+    ST32(q + 64, 6); ST32(q + 68, 5); ST32(q + 72, 32);               /* max axes, axes, max buttons */
+    RET(0);
+}
+HLE(joyGetDevCapsW) { joy_caps(c, 1); }
+HLE(joyGetDevCapsA) { joy_caps(c, 0); }
 HLE(joySetCapture) { RET(167); }
 HLE(joyReleaseCapture) { RET(0); }
 HLE(SetHandleCount) { RET(A1); }   /* obsolete: the count asked for */
