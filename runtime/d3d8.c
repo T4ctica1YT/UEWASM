@@ -382,8 +382,9 @@ static void d8_dev_raster(CPU* c)
     uint64_t a[2] = { 0, A2 };
     RET(d9_call(d8_hidden(THIS), 19, a, 2));
 }
-static void d8_dev_gamma(CPU* c) { (void)c; RET(D3D_OK); }
-static void d8_dev_get_gamma(CPU* c) { if (A2) memset(G2H(A2), 0, 3 * 256 * 2); RET(D3D_OK); }
+/* D3D8's SetGammaRamp(Flags, ramp) and GetGammaRamp(ramp): D3D9's with swap chain 0 */
+static void d8_dev_gamma(CPU* c) { uint64_t a[3] = { 0, A2, A3 }; RET(d9_call(d8_hidden(THIS), 21, a, 3)); }
+static void d8_dev_get_gamma(CPU* c) { uint64_t a[2] = { 0, A2 }; RET(d9_call(d8_hidden(THIS), 22, a, 2)); }
 
 static void d8_dev_create_texture(CPU* c)
 {

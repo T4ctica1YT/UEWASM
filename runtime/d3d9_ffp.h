@@ -68,5 +68,8 @@ typedef struct {
 /* build the pair for this draw; the caller frees both and owns the tokens until make_sh copied them */
 uint32_t* ffp_build_vs(const FfpState* f, uint32_t* bytes);
 uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes);
+/* the gamma-ramp pass: s0 the frame, s1 a 256x1 table holding the red, green and blue ramps; each channel is looked up
+   in its own column of the table (D3D's SetGammaRamp, applied when the frame is presented) */
+uint32_t* ffp_build_gamma_ps(uint32_t* bytes);
 /* texture stages that sample a texture, for the startup log line */
 int ffp_texture_stages(const FfpState* f);

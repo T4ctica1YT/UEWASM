@@ -371,6 +371,11 @@ fn png_pixels(data: &[u8]) -> impl Fn(usize, usize) -> (u8, u8, u8) {
 pub fn gfx(args: &[String]) -> bool {
     let has = |k: &str| args.iter().any(|a| a == k);
     let (d3d8, d3d9, volume, mem64, srgb, debug) = (has("d3d8"), has("d3d9"), has("volume"), has("mem64"), has("srgb"), has("debug"));
+    // gamma (with d3d8): ?gamma=1 applies the dark ramp the test sets, so the checked pixels come out a quarter as bright
+    let gamma = has("gamma");
+    if gamma && !d3d8 {
+        die("gfx: gamma goes with d3d8");
+    }
     if d3d8 && (d3d9 || volume) {
         die("gfx: d3d8 cannot be combined with d3d9 or volume");
     }
@@ -419,7 +424,10 @@ pub fn gfx(args: &[String]) -> bool {
     let srv = cdp::Server::start(&uewserve(), &web, &[]).unwrap_or_else(|e| die(e));
     let mut b = launch(&["--mute-audio", "--ignore-gpu-blocklist", "--use-angle=d3d11", "--enable-unsafe-webgpu"]);
     let mut page = b.new_page(640, 360).unwrap_or_else(|e| die(e));
-    let url = format!("http://localhost:{}/index.html{}", srv.port, if debug { "?debug" } else { "" });
+    let mut q: Vec<&str> = vec![];
+    if debug { q.push("debug"); }
+    if gamma { q.push("gamma=1"); }
+    let url = format!("http://localhost:{}/index.html{}{}", srv.port, if q.is_empty() { "" } else { "?" }, q.join("&"));
     page.goto(&mut b, &url, Duration::from_secs(120)).unwrap_or_else(|e| die(e));
     let _ = page.wait(&mut b, Duration::from_millis(2500));
     let shot = page.screenshot(&mut b).unwrap_or_else(|e| die(e));
@@ -441,15 +449,20 @@ pub fn gfx(args: &[String]) -> bool {
         return ok;
     }
     // clear colour (0.05, 0.1, 0.3): stored as is, or sRGB-encoded on an sRGB back buffer
-    let want = if srgb { (63, 89, 149) } else { (13, 25, 76) };
+    let want = if srgb { (63, 89, 149) } else if gamma { (3, 6, 19) } else { (13, 25, 76) };
     println!("corner pixel {corner:?} (expect about {want:?} clear colour)");
     println!("center pixel {center:?} (expect a mix of red/green/blue from the triangle)");
-    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > 40;
+    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > if gamma { 10 } else { 40 };
     if d3d8 {
         // the fixed-function point list: one 40-pixel yellow XYZRHW point at (560, 60), expanded on the CPU
         let point = px(560, 60);
         println!("point pixel {point:?} (expect about (255, 255, 0): a plain point, no sprite)");
-        ok &= near(point, (255, 255, 0), 40);
+        ok &= near(point, if gamma { (63, 63, 0) } else { (255, 255, 0) }, if gamma { 12 } else { 40 });
+        // a lit point: red material, one white directional light on its normal. The test also sets a dark gamma ramp
+        // on its windowed device, which D3D keeps but does not apply, so these pixels must not get darker
+        let lit = px(80, 60);
+        println!("lit point pixel {lit:?} (expect about (255, 0, 0): lit by the material's red diffuse)");
+        ok &= near(lit, if gamma { (63, 0, 0) } else { (255, 0, 0) }, if gamma { 12 } else { 40 });
     }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok

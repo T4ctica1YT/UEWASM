@@ -323,6 +323,9 @@ static struct {
     Sh *vs, *ps;
     uint32_t fvf;
     uint32_t cur_pal;               /* SetCurrentTexturePalette */
+    uint16_t gamma[3][256];         /* SetGammaRamp: D3DGAMMARAMP red, green, blue */
+    int gamma_on;                   /* the ramp is not the identity, so presents go through the gamma pass */
+    int windowed;                   /* D3DPRESENT_PARAMETERS.Windowed: D3D applies the gamma ramp only in fullscreen */
     int swvp;                       /* SetSoftwareVertexProcessing: accepted, the same pipeline runs either way */
     float xf[512][16];              /* SetTransform: view=2, projection=3, texture0-7=16-23, world=256-511 */
     int xf_dirty;
@@ -1215,6 +1218,7 @@ static void d3d_monitor(CPU* c) { RET(0x10001); }
 
 static void make_backbuffer(void);
 static void d3d_create_device(CPU* c);
+static void gamma_identity(void);
 
 /* ---------------------------------------------------------------- device: helpers */
 
@@ -1247,6 +1251,7 @@ static void present_params(uint64_t pp)
     uint32_t auto_ds = (uint32_t)LD32(pp + hw + GP + 4);
     S.ds_fmt = auto_ds ? (uint32_t)LD32(pp + hw + GP + 8) : 0;
     memcpy(S.pp, G2H(pp), RT_G32 ? 56 : 64);
+    S.windowed = LD32(pp + hw + GP) != 0;
 }
 
 static uint64_t new_surface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool)
@@ -1649,6 +1654,8 @@ static void pt_quad(uint8_t* out, float sx, float sy, float z, float hw, float h
 }
 
 /* returns 1 when it handled the draw (whether or not anything was drawn) */
+static void pv_light(const float* wp, const float* wn, const float* vc0, const float* vc1, int has0, int has1, float* out);
+static void mat_inv_transpose(const float* m, float* out);
 static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, uint64_t idxmem, int idx32,
                    const uint8_t* up, uint32_t up_stride)
 {
@@ -1687,7 +1694,8 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
                 vidx = (int64_t)v + base;
             }
             if (vidx < 0) continue;
-            float pos[4] = { 0, 0, 0, 1 }, col[4] = { 1, 1, 1, 1 }, tc[8][4];
+            float pos[4] = { 0, 0, 0, 1 }, col[4] = { 1, 1, 1, 1 }, col1[4] = { 0, 0, 0, 0 }, nrm[4] = { 0, 0, 0, 0 }, tc[8][4];
+            int has_n = 0, has_c0 = 0, has_c1 = 0;
             float psize = 0;
             int have_size = 0;
             memset(tc, 0, sizeof tc);
@@ -1703,9 +1711,14 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
                 }
                 const uint8_t* p = vp0 + d->e[k].offset;
                 uint8_t us = d->e[k].usage, ix = d->e[k].index;
-                if (us == 0 || us == 9) pt_elem(p, d->e[k].type, pos);
+                if (us == 0 || us == 9) {
+                    pt_elem(p, d->e[k].type, pos);
+                    if (d->e[k].type < 3) pos[3] = 1.0f;    /* pt_elem leaves missing components 0; w defaults to 1 */
+                }
                 else if (us == 4) { float v[4]; pt_elem(p, d->e[k].type, v); psize = v[0]; have_size = 1; }
-                else if (us == 10 && ix == 0) pt_elem(p, d->e[k].type, col);
+                else if (us == 10 && ix == 0) { pt_elem(p, d->e[k].type, col); has_c0 = 1; }
+                else if (us == 10 && ix == 1) { pt_elem(p, d->e[k].type, col1); has_c1 = 1; }
+                else if (us == 3 && ix == 0) { pt_elem(p, d->e[k].type, nrm); has_n = 1; }
                 else if (us == 5 && ix < 8 && !sprite) {
                     float v[4];
                     pt_elem(p, d->e[k].type, v);
@@ -1725,6 +1738,25 @@ static int pt_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, 
                 sy = (0.5f - cy / cw * 0.5f) * vh + vy;
                 /* D3D clip-space z already runs 0-1; the viewport maps it to MinZ-MaxZ */
                 z = f32of(S.vp[4]) + cz / cw * (f32of(S.vp[5]) - f32of(S.vp[4]));
+            }
+            if (S.rs[137] && !rhw) {
+                /* fixed-function lighting, as the vertex shader would do it: lit from the normal when there is one,
+                   the material's emissive and ambient terms otherwise */
+                float wp[3], wn[3] = { 0, 0, 0 }, lit[4], it[16];
+                const float* W = S.xf[256];
+                mat_inv_transpose(W, it);
+                for (int k = 0; k < 3; k++) {
+                    wp[k] = pos[0] * W[k] + pos[1] * W[4 + k] + pos[2] * W[8 + k] + W[12 + k];
+                    if (has_n) wn[k] = nrm[0] * it[k * 4] + nrm[1] * it[k * 4 + 1] + nrm[2] * it[k * 4 + 2];
+                }
+                if (has_n) pv_light(wp, wn, col, col1, has_c0, has_c1, lit);
+                else {
+                    float ga[4];
+                    argb(S.rs[139], ga);
+                    for (int k = 0; k < 3; k++) lit[k] = S.material[12 + k] + S.material[4 + k] * ga[k];
+                    lit[3] = S.material[3];
+                }
+                for (int k = 0; k < 4; k++) col[k] = lit[k] < 0 ? 0 : lit[k] > 1 ? 1 : lit[k];
             }
             float sz = have_size ? psize : base_size;
             if (scaled) {
@@ -2320,9 +2352,108 @@ static void dev_reset(CPU* c)
     RET(D3D_OK);
 }
 
+/* ---------------------------------------------------------------- gamma ramp */
+
+/* the ramp as a 256x1 A8R8G8B8 table and a copy of the frame to read from; the pass draws the frame back through the
+   table, so what the browser shows is what the game's brightness setting asked for */
+static D9 *gamma_lut, *gamma_src;
+static Sh* gamma_ps(void)
+{
+    static Sh* s;
+    static int tried;
+    if (s || tried) return s;
+    tried = 1;
+    uint32_t bytes = 0;
+    uint32_t* code = ffp_build_gamma_ps(&bytes);
+    if (code) s = ffp_make(code, bytes, 1);
+    free(code);
+    return s;
+}
+static void gamma_upload(void)
+{
+    if (!gamma_lut) gamma_lut = make_res(O_TEX, 256, 1, 1, 1, 0, 21, POOL_MANAGED);
+    uint64_t m = g_alloc(1024);
+    if (!gamma_lut || !m) { g_free(m); return; }
+    uint8_t* p = (uint8_t*)G2H(m);
+    for (int i = 0; i < 256; i++) {
+        p[4 * i + 0] = (uint8_t)(S.gamma[2][i] >> 8);
+        p[4 * i + 1] = (uint8_t)(S.gamma[1][i] >> 8);
+        p[4 * i + 2] = (uint8_t)(S.gamma[0][i] >> 8);
+        p[4 * i + 3] = 255;
+    }
+    upload(gamma_lut, 0, 0, NULL, m, 1024);
+    g_free(m);
+}
+static void gamma_identity(void)
+{
+    for (int k = 0; k < 3; k++) for (int i = 0; i < 256; i++) S.gamma[k][i] = (uint16_t)(i * 257);
+    S.gamma_on = 0;
+}
+static void gamma_pass(D9* bb)
+{
+    Sh* ps = gamma_ps();
+    if (!ps || !bb || !gamma_lut) return;
+    if (gamma_src && (gamma_src->w != bb->w || gamma_src->h != bb->h || gamma_src->fmt != bb->fmt)) { free_d9(gamma_src); gamma_src = NULL; }   /* the last frame that read it was submitted at the previous present */
+    if (!gamma_src) gamma_src = make_res(O_SURF, bb->w, bb->h, 1, 1, 1, bb->fmt, POOL_DEFAULT);
+    if (!gamma_src) return;
+    int32_t full[4] = { 0, 0, (int32_t)bb->w, (int32_t)bb->h };
+    builtin_stretch(bb, full, gamma_src, full, 0);
+    GpuCtx x;
+    memset(&x, 0, sizeof x);
+    x.rtv[0] = surf_rtv(bb, 0);
+    GpuView* sv = surf_srv(gamma_src);
+    GpuView* lv = tex_srv(gamma_lut, 0);
+    if (!x.rtv[0] || !sv || !lv) return;
+    x.sh[SH_VS] = builtin_vs(1)->base;
+    x.sh[SH_PS] = ps->base;
+    x.cb[SH_VS][0] = B.vcb; x.cb[SH_PS][0] = B.pcb;
+    x.layout = B.layout;
+    x.srv[SH_PS][0] = sv;
+    x.srv[SH_PS][1] = lv;
+    uint32_t sd[13] = { 0, 3, 3, 3, 0, 1, 8, 0, 0, 0, 0, 0, 0 };
+    float big = 1000.0f;
+    memcpy(&sd[12], &big, 4);
+    x.samp[SH_PS][0] = x.samp[SH_PS][1] = state_of(4, sd, 52);
+    uint32_t bd[66] = { 0 };
+    bd[1] = 1;
+    for (int i = 0; i < 8; i++) { uint32_t* r = bd + 2 + 8 * i; r[1] = 2; r[2] = 1; r[3] = 1; r[4] = 2; r[5] = 1; r[6] = 1; r[7] = 0xF; }
+    x.blend = state_of(1, bd, 264);
+    uint32_t dd[13] = { 0, 0, 8, 0, 0xFFFF, 1, 1, 1, 8, 1, 1, 1, 8 };
+    x.depth = state_of(2, dd, 52);
+    uint32_t rd[10] = { 3, 1, 0, 0, 0, 0, 1, 1, 0, 0 };
+    x.raster = state_of(3, rd, 40);
+    x.sample_mask = 0xFFFFFFFF;
+    x.vp[0].w = (float)bb->w; x.vp[0].h = (float)bb->h; x.vp[0].maxz = 1;
+    x.nvp = 1;
+    x.scissor[0][2] = (int32_t)bb->w; x.scissor[0][3] = (int32_t)bb->h;
+    x.nscissor = 1;
+    builtin_quad(&x, -1, 1, 1, -1, 0, 0, 0, 1, 1);
+}
+static void dev_set_gamma(CPU* c)
+{
+    if (!A4) { RET(D3D_OK); return; }
+    memcpy(S.gamma, G2H(A4), sizeof S.gamma);
+    int ident = 1;
+    for (int k = 0; k < 3 && ident; k++)
+        for (int i = 0; i < 256; i++) { int d = (int)S.gamma[k][i] - i * 257; if (d < -256 || d > 256) { ident = 0; break; } }
+    S.gamma_on = !ident;
+    if (S.gamma_on) gamma_upload();
+    static int said;
+    if (S.gamma_on && said++ < 2)
+        host_log("[d3d9] gamma ramp set: %s", !S.windowed ? "frames are presented through it"
+                 : host_query_int("gamma") > 0 ? "applied to the windowed device (?gamma=1)" : "kept, not applied (windowed, as in D3D; ?gamma=1 applies it)");
+    RET(D3D_OK);
+}
+static void dev_get_gamma(CPU* c) { if (A3) memcpy(G2H(A3), S.gamma, sizeof S.gamma); RET(D3D_OK); }
+
 static void dev_present(CPU* c)
 {
     D9* bb = D(S.backbuf);
+    /* ?gamma=1 applies the ramp to a windowed device too (D3D does not, so a UE2 game run windowed has no brightness
+       setting otherwise) */
+    static int force = -1;
+    if (force < 0) force = host_query_int("gamma") > 0;
+    if (S.gamma_on && (!S.windowed || force) && bb && gpu->draw) gamma_pass(bb);
     if (gpu->present) gpu->present(bb ? bb->r : NULL, S.bb_w, S.bb_h);
     reap();
     S.frames++;
@@ -3363,7 +3494,7 @@ static void setup(void)
     SET(K_Dev, 7, dev_get_caps); SET(K_Dev, 8, dev_display_mode); SET(K_Dev, 9, dev_creation_params); SET(K_Dev, 10, dev_ok);
     SET(K_Dev, 11, dev_ok); SET(K_Dev, 12, dev_show_cursor); SET(K_Dev, 13, dev_invalid); SET(K_Dev, 14, dev_get_swapchain);
     SET(K_Dev, 15, dev_num_swapchains); SET(K_Dev, 16, dev_reset); SET(K_Dev, 17, dev_present); SET(K_Dev, 18, dev_get_backbuffer);
-    SET(K_Dev, 19, dev_raster_status); SET(K_Dev, 20, dev_ok); SET(K_Dev, 21, dev_ok); SET(K_Dev, 22, dev_ok);
+    SET(K_Dev, 19, dev_raster_status); SET(K_Dev, 20, dev_ok); SET(K_Dev, 21, dev_set_gamma); SET(K_Dev, 22, dev_get_gamma);
     SET(K_Dev, 23, dev_create_texture); SET(K_Dev, 24, dev_create_volume); SET(K_Dev, 25, dev_create_cube); SET(K_Dev, 26, dev_create_vb);
     SET(K_Dev, 27, dev_create_ib); SET(K_Dev, 28, dev_create_rt); SET(K_Dev, 29, dev_create_ds); SET(K_Dev, 30, dev_update_surface);
     SET(K_Dev, 31, dev_update_texture); SET(K_Dev, 32, dev_get_rt_data); SET(K_Dev, 33, dev_ok); SET(K_Dev, 34, dev_stretch);
@@ -3441,6 +3572,7 @@ static void d3d_create_device(CPU* c)
     present_params(ARG(6));
     make_backbuffer();
     default_state();
+    gamma_identity();
     if (gpu->resize) gpu->resize(S.bb_w, S.bb_h);
     STP(ARG(7), S.dev);
     RET(D3D_OK);

@@ -321,6 +321,47 @@ static HRESULT draw_point(Obj8* dev)
     return draw_up(dev, D3DPT_POINTLIST, 1, &p, sizeof p);
 }
 
+/* a lit point: a 40-pixel point at (80, 60) from an XYZ | NORMAL vertex (identity matrices), a red material and one
+   white directional light shining straight at its normal, so it comes out red */
+struct LitVertex8 { float x, y, z, nx, ny, nz; };
+typedef HRESULT (D8API *PFN_SET_PTR)(Obj8*, const void*);
+typedef HRESULT (D8API *PFN_SET_LIGHT)(Obj8*, DWORD, const void*);
+typedef HRESULT (D8API *PFN_LIGHT_ENABLE)(Obj8*, DWORD, BOOL);
+static HRESULT draw_lit_point(Obj8* dev)
+{
+    float mat[17] = { 1, 0, 0, 1 };                  /* diffuse red; ambient, specular, emissive zero */
+    ((PFN_SET_PTR)dev->vtbl[42])(dev, mat);
+    DWORD light[26] = { 3 /* DIRECTIONAL */ };
+    float* lf = (float*)light;
+    lf[1] = lf[2] = lf[3] = lf[4] = 1.0f;            /* diffuse white */
+    lf[18] = 1.0f;                                   /* direction +z */
+    lf[19] = 1000.0f;                                /* range */
+    ((PFN_SET_LIGHT)dev->vtbl[44])(dev, 0, light);
+    ((PFN_LIGHT_ENABLE)dev->vtbl[46])(dev, 0, TRUE);
+    set_rs(dev, D3DRS_LIGHTING, 1);
+    set_vs(dev, 0x2 | 0x10);                         /* XYZ | NORMAL */
+    LitVertex8 v = { -0.75f, 2.0f / 3.0f, 0.5f, 0.0f, 0.0f, -1.0f };
+    HRESULT hr = draw_up(dev, D3DPT_POINTLIST, 1, &v, sizeof v);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+    return hr;
+}
+
+/* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
+   so the frame (and the pixels the harness checks) must come out unchanged */
+typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
+typedef HRESULT (D8API *PFN_GET_GAMMA)(Obj8*, WORD*);
+static void gamma_check(Obj8* dev)
+{
+    static WORD ramp[3 * 256];
+    ((PFN_GET_GAMMA)dev->vtbl[19])(dev, ramp);
+    /* current Windows reports 0, 1, ... 255 (8-bit values); a 16-bit identity is i * 257. Either rises steadily */
+    int rising = ramp[0] == 0;
+    for (int i = 1; i < 256; i++) if (ramp[i] <= ramp[i - 1]) rising = 0;
+    printf("gamma identity %s\n", rising ? "yes" : "no");
+    for (int i = 0; i < 3 * 256; i++) ramp[i] = (WORD)((i % 256) * 64);   /* a quarter as bright */
+    ((PFN_SET_GAMMA)dev->vtbl[18])(dev, 0, ramp);
+}
+
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
 int main()
@@ -468,7 +509,10 @@ int main()
     clear(dev);
     hr = draw_indexed(dev);
     HRESULT ph = draw_point(dev);
+    HRESULT lh = draw_lit_point(dev);
     end_scene(dev);
+    printf("lit point %s\n", SUCCEEDED(lh) ? "ok" : "failed");
+    gamma_check(dev);
     printf("draw %s\n", SUCCEEDED(hr) ? "ok" : "failed");
     printf("point %s\n", SUCCEEDED(ph) ? "ok" : "failed");
     process_check(dev, verts);

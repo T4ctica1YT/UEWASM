@@ -669,6 +669,30 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
     return b.t;
 }
 
+uint32_t* ffp_build_gamma_ps(uint32_t* bytes)
+{
+    TB b;
+    memset(&b, 0, sizeof b);
+    tb_op(&b, 0xFFFF0300);                                          /* ps_3_0 */
+    def(&b, 0, 255.0f / 256.0f, 0.5f / 256.0f, 0.5f, 0.0f);         /* value -> the middle of its texel; v = 0.5 */
+    dcl(&b, 5, 0, 0x90030000u);                                     /* dcl_texcoord v0.xy */
+    for (uint32_t s = 0; s < 2; s++) { tb_op(&b, 0x0200001F); tb_op(&b, 0x90000000u | (2u << 27) | s); tb_op(&b, 0xA00F0800u | s); }
+    tb_op(&b, 0x03000042); tb_op(&b, D_T(0, MASK_ALL)); tb_op(&b, S_IN(0)); tb_op(&b, 0xA0E40800u);     /* texld r0, v0, s0 */
+    op4(&b, F_MAD, D_T(1, MASK_ALL), S_T(0), S_CX(0), S_CY(0));
+    op2(&b, F_MOV, D_T(2, MASK_ALL), S_CZ(0));
+    for (int k = 0; k < 3; k++) {
+        op2(&b, F_MOV, D_T(2, MASK_X), t_comp(1, k));
+        tb_op(&b, 0x03000042); tb_op(&b, D_T(3, MASK_ALL)); tb_op(&b, S_T(2)); tb_op(&b, 0xA0E40801u);  /* texld r3, r2, s1 */
+        op2(&b, F_MOV, D_T(4, 1u << k), S_T(3));
+    }
+    op2(&b, F_MOV, D_T(4, MASK_W), S_T(0));
+    op2(&b, F_MOV, D_OC(0), S_T(4));
+    tb_op(&b, 0x0000FFFF);
+    if (b.bad) { free(b.t); *bytes = 0; return NULL; }
+    *bytes = (uint32_t)b.n * 4;
+    return b.t;
+}
+
 int ffp_texture_stages(const FfpState* f)
 {
     int n = 0;
