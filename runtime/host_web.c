@@ -41,6 +41,12 @@ void host_audio_write(const float* frames, int count)
     ff_pushed += (uint64_t)count;
 }
 
+int js_mic_open(int rate);
+int js_mic_read(float* out, int max);
+int host_query_int(const char* name);
+int host_mic_open(int rate) { return host_query_int("mic") > 0 ? js_mic_open(rate) : 0; }
+int host_mic_read(float* out, int max) { return js_mic_read(out, max); }
+
 void host_rumble(int index, int lo, int hi);
 
 int web_next_event(int* out);

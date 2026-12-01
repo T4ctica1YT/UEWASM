@@ -923,9 +923,7 @@ HLE(acmMetrics)
 }
 HLE(timeGetDevCaps) { if (A1 && (uint32_t)A2 >= 8) { ST32(A1, 1); ST32(A1 + 4, 1000000); } RET(0); }
 
-/* ---- DirectSound capture and enumeration: no microphones; one output device for enumeration ---- */
-HLE(DirectSoundCaptureCreate) { if (A2) ST64(A2, 0); RET(0x88780078); }   /* DSERR_NODRIVER */
-HLE(DirectSoundCaptureEnumerateW) { RET(0); }
+/* ---- DirectSound enumeration (capture itself is in hle_dsound.c): one output device ---- */
 /* as Windows does: the primary driver (NULL GUID) first, then the device under its own GUID; a FALSE return stops it.
    UE2's audio setup and the OpenAL router it loads pick their output device from this list */
 static void ds_enumerate(CPU* c, int wide)
@@ -948,6 +946,29 @@ static void ds_enumerate(CPU* c, int wide)
     RET(0);
 }
 HLE(DirectSoundEnumerateW) { ds_enumerate(c, 1); }
+/* capture devices: with ?mic=1 the primary capture driver and the browser's microphone; none otherwise */
+static void dsc_enumerate(CPU* c, int wide)
+{
+    static const uint8_t guid[16] = { 0x55, 0x45, 0x57, 0x41, 0x53, 0x4D, 0x49, 0x43, 0x8A, 0x10, 0x00, 0xA0, 0xC9, 0x0D, 0x53, 0x02 };
+    uint64_t cb = A1, ctx = A2;
+    if (!cb) { RET(0x80070057); return; }
+    if (host_query_int("mic") <= 0) { RET(0); return; }
+    uint64_t g = g_calloc(16 + 3 * 128);
+    if (!g) { RET(0x8007000E); return; }
+    memcpy(G2H(g), guid, 16);
+    const char* names[2] = { "Primary Sound Capture Driver", "Web Microphone" };
+    for (int i = 0; i < 2; i++) {
+        uint64_t desc = g + 16, mod = g + 16 + 256;
+        if (wide) { utf8_to_wstr(names[i], desc, 64); utf8_to_wstr(i ? "uewasm.mic" : "", mod, 64); }
+        else { strcpy((char*)G2H(desc), names[i]); strcpy((char*)G2H(mod), i ? "uewasm.mic" : ""); }
+        uint64_t a[4] = { i ? g : 0, desc, mod, ctx };
+        if (!(uint32_t)rt_invoke(c, cb, 4, a)) break;
+    }
+    g_free(g);
+    RET(0);
+}
+HLE(DirectSoundCaptureEnumerateW) { dsc_enumerate(c, 1); }
+HLE(DirectSoundCaptureEnumerateA) { dsc_enumerate(c, 0); }
 HLE(DirectSoundEnumerateA) { ds_enumerate(c, 0); }
 
 /* ---- other graphics APIs games probe for ---- */

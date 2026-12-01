@@ -369,7 +369,6 @@ STUB(D3DPERF_BeginEvent, 0)
 STUB(D3DPERF_EndEvent, 0)
 STUB(D3DPERF_SetMarker, 0)
 STUB(D3DPERF_GetStatus, 0)
-STUB(DirectSoundCaptureCreate8, 0x88780078)
 
 /* kernel32 leftovers */
 HLE(FormatMessageW)

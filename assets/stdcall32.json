@@ -325,6 +325,7 @@
 "DirectInput8Create": 20,
 "DirectSoundCaptureCreate": 12,
 "DirectSoundCaptureCreate8": 12,
+"DirectSoundCaptureEnumerateA": 8,
 "DirectSoundCaptureEnumerateW": 8,
 "DirectSoundCreate": 12,
 "DirectSoundCreate8": 12,

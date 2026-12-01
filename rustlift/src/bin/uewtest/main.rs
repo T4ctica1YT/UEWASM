@@ -151,6 +151,7 @@ fn main() {
         "net" => suites::net(),
         "web" => suites::web(),
         "gfx" => suites::gfx(rest),
+        "mic" => suites::mic(rest),
         "steam-pair" => suites::steam_pair(rest),
         "sse" => suites::sse(),
         "extract-dxbc" => shaders::extract_dxbc(rest),

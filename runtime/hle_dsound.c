@@ -5,7 +5,12 @@
    listener. Buffers made with DSBCAPS_CTRL3D answer IDirectSound3DBuffer: their position, distances and mode set a
    distance rolloff and a stereo pan against the listener, the sound cone attenuates a source facing away, and the
    source's and listener's velocities shift its pitch (Doppler). Deferred settings apply at once. Effects and capture
-   are not implemented. */
+   are not implemented.
+
+   Capture (voice chat, such as UT2004's) is there with ?mic=1: IDirectSoundCapture8 and capture buffers with Lock, the
+   capture/read cursors, looping and position notifications, filled from the browser's microphone at the buffer's own
+   format by a capture thread. Without the switch there is no capture device (DSERR_NODRIVER), so a game turns voice
+   chat off instead of the page asking for the microphone unprompted. */
 #include "com.h"
 #include "sched.h"
 
@@ -35,6 +40,7 @@ typedef struct {
     int32_t cone_vol;
     float min_dist, max_dist;
     uint32_t mode3;
+    int capture;                /* a capture buffer: written from the microphone, pos counts captured frames */
 } Buf;
 
 /* DS3DLISTENER without dwSize */
@@ -47,6 +53,7 @@ static Buf* bufs[MAXBUF];
 static int nbufs, mixer;
 static ComKind K_DS = { "IDirectSound8", 12, { 0 } }, K_Buf = { "IDirectSoundBuffer8", 24, { 0 } }, K_Notify = { "IDirectSoundNotify", 4, { 0 } };
 static ComKind K_3D = { "IDirectSound3DBuffer", 21, { 0 } }, K_Lis = { "IDirectSound3DListener", 18, { 0 } };
+static ComKind K_DSC = { "IDirectSoundCapture8", 6, { 0 } }, K_CBuf = { "IDirectSoundCaptureBuffer8", 14, { 0 } };
 static const uint8_t IID_Notify[16] = { 0x83, 0x07, 0x21, 0xB0, 0xCD, 0x89, 0xD0, 0x11, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16 };
 /* IID_IDirectSound3DBuffer {279AFA86-4981-11CE-A521-0020AF0BE560}, IID_IDirectSound3DListener {279AFA84-...} */
 static const uint8_t IID_3DBuf[16] = { 0x86, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 };
@@ -470,6 +477,140 @@ static void setup(void)
 }
 
 static uint64_t new_device(void) { setup(); return com_new(&K_DS, NULL, 0); }
+
+/* ---- DirectSound capture ---- */
+static Buf* cbufs[8];
+static int ncbufs, capturer;
+static void capture_loop(CPU* c)
+{
+    static float in[4800];
+    for (;;) {
+        sched_sleep(c, 10);
+        for (int i = 0; i < ncbufs; i++) {
+            Buf* b = cbufs[i];
+            if (!b || !b->playing || !b->align || !b->size) continue;
+            uint32_t frames = b->size / b->align, room = frames;
+            if (room > 4800) room = 4800;
+            int n = host_mic_read(in, (int)room);
+            uint32_t before = ((uint32_t)b->pos % frames) * b->align;
+            for (int k = 0; k < n; k++) {
+                uint32_t f = (uint32_t)b->pos % frames;
+                uint8_t* p = (uint8_t*)G2H(b->mem) + (uint64_t)f * b->align;
+                float v = in[k] < -1 ? -1 : in[k] > 1 ? 1 : in[k];
+                for (uint32_t ch = 0; ch < b->ch; ch++) {
+                    if (b->bits == 8) p[ch] = (uint8_t)(v * 127.0f + 128.0f);
+                    else { int16_t s = (int16_t)(v * 32767.0f); memcpy(p + 2 * ch, &s, 2); }
+                }
+                b->pos += 1;
+                if (!b->looping && (uint32_t)b->pos >= frames) { b->playing = 0; stopped(b); break; }
+            }
+            if (n) fire(b, before, ((uint32_t)b->pos % frames) * b->align);
+        }
+    }
+}
+static Buf* CB(uint64_t o) { return o ? (Buf*)com_host(o) : NULL; }
+/* DSCBUFFERDESC: size, flags, buffer bytes, reserved, format pointer */
+static void dsc_create_buffer(CPU* c)
+{
+    uint64_t d = A2;
+    if (!d || !A3 || ncbufs >= 8) { RET(0x80070057); return; }
+    uint64_t w = LDP(d + 16);
+    if (!w || LD16(w) != 1) { RET(0x88780032); return; }   /* DSERR_BADFORMAT: PCM only */
+    Buf* b = calloc(1, sizeof *b);
+    b->capture = 1;
+    b->size = (uint32_t)LD32(d + 8);
+    set_format(b, w);
+    if (!b->size || !b->align || (b->bits != 8 && b->bits != 16) || b->ch > 2) { free(b); RET(0x88780032); return; }
+    b->mem = g_calloc((uint64_t)b->size + 16);
+    b->obj = com_new(&K_CBuf, b, 0);
+    cbufs[ncbufs++] = b;
+    if (!host_mic_open((int)b->rate)) host_log("[dsound] capture buffer made, but the microphone could not be opened");
+    if (!capturer) { capturer = 1; sched_create(rt_dyn_thunk(capture_loop, "dsound_capture"), 0, 0); }
+    STP(A3, b->obj);
+    RET(0);
+}
+/* DSCCAPS: size, flags, formats (WAVE_FORMAT_* bits), channels */
+static void dsc_caps(CPU* c)
+{
+    uint64_t p = A2;
+    if (!p) { RET(0x80070057); return; }
+    ST32(p + 4, 0); ST32(p + 8, 0xFFF); ST32(p + 12, 2);
+    RET(0);
+}
+static void cb_caps(CPU* c) { Buf* b = CB(THIS); if (!b || !A2) { RET(0x80070057); return; } ST32(A2 + 4, 0); ST32(A2 + 8, b->size); ST32(A2 + 12, 0); RET(0); }
+static void cb_position(CPU* c)
+{
+    Buf* b = CB(THIS);
+    if (!b) { RET(0x80070057); return; }
+    uint32_t pos = b->align && b->size ? ((uint32_t)b->pos * b->align) % b->size : 0;
+    if (A2) ST32(A2, pos);
+    if (A3) ST32(A3, pos);
+    RET(0);
+}
+static void cb_status(CPU* c) { Buf* b = CB(THIS); if (A2) ST32(A2, b && b->playing ? 1 | (b->looping ? 2 : 0) : 0); RET(0); }   /* DSCBSTATUS_CAPTURING, LOOPING */
+static void cb_start(CPU* c) { Buf* b = CB(THIS); if (b) { b->playing = 1; b->looping = ((uint32_t)A2 & 1) != 0; } RET(0); }
+static void cb_stop(CPU* c) { Buf* b = CB(THIS); if (b && b->playing) { b->playing = 0; stopped(b); } RET(0); }
+/* Lock(offset, bytes, p1, n1, p2, n2, flags): DSCBLOCK_ENTIREBUFFER is 1 */
+static void cb_lock(CPU* c)
+{
+    Buf* b = CB(THIS);
+    uint32_t off = (uint32_t)A2, n = (uint32_t)A3, fl = (uint32_t)ARG(8);
+    if (!b || !b->size) { RET(0x80070057); return; }
+    if (fl & 1) { off = 0; n = b->size; }
+    off %= b->size;
+    if (n > b->size) n = b->size;
+    uint32_t first = off + n <= b->size ? n : b->size - off;
+    if (A4) STP(A4, b->mem + off);
+    if (ARG(5)) ST32(ARG(5), first);
+    if (ARG(6)) STP(ARG(6), first < n ? b->mem : 0);
+    if (ARG(7)) ST32(ARG(7), n - first);
+    RET(0);
+}
+static void cb_qi(CPU* c)
+{
+    Buf* b = CB(THIS);
+    uint64_t o = THIS;
+    if (b && iid_eq(A2, IID_Notify)) o = com_new(&K_Notify, b, 0);
+    else ST32(THIS + 8, LD32(THIS + 8) + 1);
+    STP(A3, o);
+    RET(0);
+}
+static void cb_release(CPU* c)
+{
+    uint32_t n = (uint32_t)LD32(THIS + 8);
+    if (n) n--;
+    ST32(THIS + 8, n);
+    Buf* b = CB(THIS);
+    if (!n && b) b->playing = 0;   /* the memory stays: the capture thread may be writing it */
+    RET(n);
+}
+static uint64_t new_capture(void)
+{
+    setup();
+    static int done;
+    if (!done) {
+        done = 1;
+        com_iunknown(&K_DSC); com_iunknown(&K_CBuf);
+        static const char dsc_args[] = "311422", cb_args[] = "31123423821553";
+        for (int i = 0; dsc_args[i]; i++) K_DSC.nargs[i] = (uint8_t)(dsc_args[i] - '0');
+        for (int i = 0; i < 14; i++) K_CBuf.nargs[i] = (uint8_t)(cb_args[i] - '0');
+        K_DSC.slots[3] = dsc_create_buffer; K_DSC.slots[4] = dsc_caps; K_DSC.slots[5] = ok;
+        GuestFn s[14] = { cb_qi, 0, cb_release, cb_caps, cb_position, buf_format, cb_status, ok, cb_lock, cb_start, cb_stop, ok,
+                          buf_unsupported, buf_unsupported };
+        for (int i = 0; i < 14; i++) if (s[i]) K_CBuf.slots[i] = s[i];
+    }
+    return com_new(&K_DSC, NULL, 0);
+}
+static void capture_create(CPU* c)
+{
+    uint64_t out = A2;
+    if (!out) { RET(0x80070057); return; }
+    if (host_query_int("mic") <= 0) { STP(out, 0); RET(0x88780078); return; }   /* DSERR_NODRIVER: no ?mic=1 */
+    STP(out, new_capture());
+    RET(0);
+}
+HLE(DirectSoundCaptureCreate) { capture_create(c); }
+HLE(DirectSoundCaptureCreate8) { capture_create(c); }
 
 /* CoCreateInstance(CLSID_DirectSound(8)): the object, initialised by the game's IDirectSound8::Initialize */
 int dsound_create(CPU* c, uint64_t clsid, uint64_t out)
