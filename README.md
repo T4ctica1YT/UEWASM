@@ -132,7 +132,7 @@ Here are the games used for Testing and some screenshots of the tool working
 | Rocket League | ✅ Works (menus and offline matches, with readable UI text; needs about 7 GB of game memory, `--mem64`) | - | UE 3 (64-bit, D3D11) | PR 0.1.4 |
 | Meccha Chameleon | ✅ Works (menus, cloud save, hosting a lobby and playing in it; EOS and Steam stand-ins) | ~35 FPS | UE 5 | Unreleased (after 0.1.4) |
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
-| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays the DreamWorks intro movie; stops when the second movie opens (D3DDrv draws the first movie's destroyed object) | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
+| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays its intro movies, and reaches the front-end menu level; the menu's 3D scene draws wrongly | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
 
 Shrek 2 is the first retail Unreal Engine 2 game run (see the table); beyond it, the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
@@ -525,6 +525,10 @@ Getting a retail UE2 game (Shrek 2) running took several fixes that any game of 
   unless created lockable, `DirectDrawCreate` answers with an `IDirectDraw7` that reports video memory,
   `GetClassInfoEx` knows the system controls, the rich edit DLLs load as stand-ins, and freed heap blocks wait in a
   short queue before reuse, as Windows' low-fragmentation heap does.
+- A runtime `guard_<export>` can stand in front of a recompiled DLL's export (the linker routes imports to it and it
+  calls the export itself). Bink's are the first: UE2 deletes the movie it is drawing when a script starts the next
+  movie from `MovieEnded`, and the renderer hands Bink the freed object's contents as a handle. Windows gets away
+  with it because that address holds non-zero bytes; the guard skips copies from handles `BinkOpen` never gave out.
 
 Joysticks: UE2's WinDrv reads its joystick through winmm (`joyGetPosEx`) or DirectInput, and both now see the
 browser's gamepads (the same ones XInput reads). winmm joysticks 0-3 report the left stick as X/Y, the triggers as Z,
