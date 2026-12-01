@@ -112,6 +112,60 @@ GThread* sched_create(uint64_t start, uint64_t param, int suspended)
     return t;
 }
 
+/* ---- deep call chains on fresh host stacks ---- */
+#include <setjmp.h>
+typedef struct Deep {
+    CPU* c;
+    uint64_t target;
+    void* back;                 /* the context the chain started from */
+    struct Deep* prev;
+    jmp_buf exit;               /* ends the chain early: a jump to a frame on an outer stack */
+} Deep;
+static void deep_entry(void* arg)
+{
+    Deep* d = arg;
+    if (!setjmp(d->exit)) rt_call(d->c, d->target);
+    for (;;) host_ctx_switch(d->back);
+}
+int sched_deep_level(void) { return current ? current->deep : 0; }
+int sched_call_deep(CPU* c, uint64_t target)
+{
+    GThread* me = current;
+    if (!me || me->deep >= 64) return 0;
+    Deep d;
+    memset(&d, 0, sizeof d);
+    d.c = c;
+    d.target = target;
+    d.back = me->ctx;
+    d.prev = me->deep_top;
+    void* ctx = host_ctx_new(deep_entry, &d, 8u << 20);
+    if (!ctx) return 0;
+    static int said;
+    if (!said++) host_log("[thread] deep guest call chain: continuing on a fresh host stack");
+    /* while the chain runs, the scheduler switches back to it whenever this thread's turn comes */
+    me->ctx = ctx;
+    me->deep++;
+    me->deep_top = &d;
+    host_ctx_switch(ctx);
+    me->ctx = d.back;
+    me->deep--;
+    me->deep_top = d.prev;
+    host_ctx_free(ctx);
+    if (me->pend) {
+        if (me->pend_level >= me->deep) { void* j = me->pend; me->pend = NULL; longjmp(*(jmp_buf*)j, 1); }
+        longjmp(me->deep_top->exit, 1);       /* further out still: end this stack's chain too */
+    }
+    return 1;
+}
+void sched_cross_jump(void* jb, int level)
+{
+    GThread* me = current;
+    if (!me || level >= me->deep || !me->deep_top) longjmp(*(jmp_buf*)jb, 1);
+    me->pend = jb;
+    me->pend_level = level;
+    longjmp(me->deep_top->exit, 1);
+}
+
 static int nframe_waiters;
 GThread* sched_find_blocked(SchedCheck check, uint64_t a, uint64_t b)
 {

@@ -319,6 +319,24 @@ impl Linker {
         out
     }
 
+    /// modules the exe does not reach through imports: on Windows they are loaded (and their DllMain and static
+    /// constructors run) only when the game calls LoadLibrary, as UE2 does for its drivers and packages' DLLs
+    pub fn on_demand(&self) -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        let mut todo = vec![0usize];
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                todo.extend(self.modules[i].deps.iter().map(|d| self.index[d]));
+            }
+        }
+        (0..self.modules.len()).filter(|i| !seen.contains(i)).collect()
+    }
+
+    /// a module's direct dependencies, as indices into `modules`
+    pub fn dep_indices(&self, i: usize) -> Vec<usize> {
+        self.modules[i].deps.iter().map(|d| self.index[d]).collect()
+    }
+
     fn thunk(&mut self, name: &str, dll: &str) -> u64 {
         let i = match self.thunk_index.get(name) {
             Some(&i) => i,

@@ -275,6 +275,26 @@ static void state_checks(Obj8* dev)
     printf("multiply transform m00 %.1f m30 %.1f\n", got.m[0][0], got.m[3][0]);
 }
 
+/* IDirect3DSurface8 has no resource methods: GetDesc and LockRect are slots 8 and 9 (UE2's D3DDrv clears its render
+   target through them) */
+typedef struct { DWORD Format, Type, Usage, Pool; UINT Size; DWORD MultiSampleType; UINT Width, Height; } SurfDesc8;
+typedef HRESULT (D8API *PFN_GET_DESC8)(Obj8*, SurfDesc8*);
+static void surface_check(Obj8* dev)
+{
+    Obj8* rt = NULL;
+    HRESULT hr = ((PFN_SB_TOKEN_OUT)dev->vtbl[32])(dev, (DWORD*)&rt);
+    if (FAILED(hr) || !rt) { printf("render target failed %08lx\n", (unsigned long)hr); return; }
+    SurfDesc8 d = {};
+    hr = ((PFN_GET_DESC8)rt->vtbl[8])(rt, &d);
+    printf("render target desc %s: %ux%u format %lu usage %lu\n", SUCCEEDED(hr) ? "ok" : "failed", d.Width, d.Height, (unsigned long)d.Format, (unsigned long)d.Usage);
+    typedef HRESULT (D8API *PFN_SURF_LOCK)(Obj8*, LockedRect8*, const RECT*, DWORD);
+    LockedRect8 lr = {};
+    hr = ((PFN_SURF_LOCK)rt->vtbl[9])(rt, &lr, NULL, 0x10 /* READONLY */);
+    printf("render target lock %s\n", SUCCEEDED(hr) && lr.pBits && lr.Pitch >= 640 * 4 ? "ok" : "failed");
+    if (SUCCEEDED(hr)) ((PFN_RELEASE)rt->vtbl[10])(rt);   /* UnlockRect(): this only */
+    release(rt);
+}
+
 /* a 40-pixel yellow point at (560, 60), drawn from an XYZRHW vertex without point sprites */
 struct PointVertex8 { float x, y, z, rhw; DWORD color; };
 
@@ -503,6 +523,7 @@ int main()
     Viewport8 vp = { 0, 0, 640, 360, 0.0f, 1.0f };
     set_viewport(dev, &vp);
     state_checks(dev);
+    surface_check(dev);
     set_transform(dev, D3DTS_WORLD, &ident);
 
     hr = begin_scene(dev);

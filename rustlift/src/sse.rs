@@ -21,7 +21,23 @@ fn store_x(f: &mut Func, val: &str, n: u32) -> R<()> {
 
 const SHIFTS: [&str; 8] = ["PSLLW", "PSLLD", "PSLLQ", "PSRLW", "PSRLD", "PSRLQ", "PSRAW", "PSRAD"];
 
+/// the MMX register an operand names (MM0-MM7), if it is one
+fn mm_reg(f: &Func, i: u32) -> Option<u32> {
+    if i >= f.ins.op_count() || f.ins.op_kind(i) != OpKind::Register {
+        return None;
+    }
+    let n = f.ins.op_register(i) as u32;
+    let b = iced_x86::Register::MM0 as u32;
+    if n >= b && n <= b + 7 { Some(n - b) } else { None }
+}
+fn uses_mm(f: &Func) -> bool {
+    (0..f.ins.op_count()).any(|i| mm_reg(f, i).is_some())
+}
+
 pub fn lookup(f: &Func, m: &str) -> Option<Handler> {
+    if m == "FEMMS" || ((m != "EMMS") && uses_mm(f)) {
+        return Some(mmx);
+    }
     let e: Option<Handler> = match m {
         "MOVAPS" | "MOVUPS" | "MOVAPD" | "MOVUPD" | "MOVDQA" | "MOVDQU" | "LDDQU" | "MOVNTPS" | "MOVNTPD" | "MOVNTDQ" | "MOVNTDQA"
         | "VMOVAPS" | "VMOVUPS" | "VMOVAPD" | "VMOVUPD" | "VMOVDQA" | "VMOVDQU" | "VLDDQU" | "VMOVNTPS" | "VMOVNTDQ" => Some(mov128),
@@ -269,6 +285,137 @@ fn blendv(f: &mut Func, m: &str) -> R<()> {
 }
 
 fn vzu(_f: &mut Func, _m: &str) -> R<()> {
+    Ok(())
+}
+
+/// MMX (UE2-era game code, Bink, Pixomatic, Vorbis): the eight 64-bit registers live in c->mm. Moves are done directly;
+/// arithmetic runs sse.h's helper for the same instruction on the values widened to 128 bits (the low 64 bits of
+/// each result are the MMX result), with the layout fixed up where the 64-bit form differs: high unpacks take the
+/// upper halves first, and packs join the two packed low halves
+fn mmx(f: &mut Func, m: &str) -> R<()> {
+    let ins = f.ins;
+    if m == "FEMMS" || m == "EMMS" {
+        return Ok(());
+    }
+    // a 64-bit (or 32-bit) source: an MMX register, memory, or for MOVD a general register
+    let src64 = |f: &mut Func, i: u32| -> R<String> {
+        if let Some(r) = mm_reg(f, i) {
+            return Ok(format!("c->mm[{r}]"));
+        }
+        if f.ins.op_kind(i) == OpKind::Memory {
+            let a = f.addr()?;
+            return Ok(match f.ins.memory_size().size() { 4 => format!("(uint64_t)LD32({a})"), _ => format!("LD64({a})") });
+        }
+        un("mmx source")
+    };
+    match m {
+        "MOVD" => {
+            if let Some(d) = mm_reg(f, 0) {
+                let v = if ins.op_kind(1) == OpKind::Memory { format!("(uint64_t)LD32({})", f.addr()?) } else { format!("(({}) & 0xFFFFFFFFull)", f.rd(1, None)?) };
+                f.emit(format!("c->mm[{d}] = {v};"));
+            } else {
+                let s = mm_reg(f, 1).ok_or(Unsup("movd".into()))?;
+                if ins.op_kind(0) == OpKind::Memory {
+                    let a = f.addr()?;
+                    f.emit(format!("ST32({a}, (uint32_t)c->mm[{s}]);"));
+                } else {
+                    f.wr(0, &format!("(uint32_t)c->mm[{s}]"))?;
+                }
+            }
+            return Ok(());
+        }
+        "MOVQ" | "MOVNTQ" => {
+            if let Some(d) = mm_reg(f, 0) {
+                let v = if is_x(f, 1) { format!("c->x[{}].q[0]", f.xmm(1)?) } else if ins.op_kind(1) == OpKind::Register && mm_reg(f, 1).is_none() { f.rd(1, None)? } else { src64(f, 1)? };
+                f.emit(format!("c->mm[{d}] = {v};"));
+            } else {
+                let s = mm_reg(f, 1).ok_or(Unsup("movq".into()))?;
+                if ins.op_kind(0) == OpKind::Memory {
+                    let a = f.addr()?;
+                    f.emit(format!("ST64({a}, c->mm[{s}]);"));
+                } else if is_x(f, 0) {
+                    let d = f.xmm(0)?;
+                    f.emit(format!("{{ XMM t_ = {{0}}; t_.q[0] = c->mm[{s}]; c->x[{d}] = t_; }}"));
+                } else {
+                    f.wr(0, &format!("c->mm[{s}]"))?;
+                }
+            }
+            return Ok(());
+        }
+        "MOVQ2DQ" => {
+            let (d, s) = (f.xmm(0)?, mm_reg(f, 1).ok_or(Unsup("movq2dq".into()))?);
+            f.emit(format!("{{ XMM t_ = {{0}}; t_.q[0] = c->mm[{s}]; c->x[{d}] = t_; }}"));
+            return Ok(());
+        }
+        "MOVDQ2Q" => {
+            let (d, s) = (mm_reg(f, 0).ok_or(Unsup("movdq2q".into()))?, f.xmm(1)?);
+            f.emit(format!("c->mm[{d}] = c->x[{s}].q[0];"));
+            return Ok(());
+        }
+        "PMOVMSKB" => {
+            let s = mm_reg(f, 1).ok_or(Unsup("pmovmskb".into()))?;
+            // the top bit of each byte, gathered with shifts (MSVC's C has no statement expressions)
+            let bits: Vec<String> = (0..8).map(|i| format!("(((c->mm[{s}] >> {}) & 1) << {i})", 8 * i + 7)).collect();
+            f.wr(0, &format!("(uint32_t)({})", bits.join(" | ")))?;
+            return Ok(());
+        }
+        "PEXTRW" => {
+            let s = mm_reg(f, 1).ok_or(Unsup("pextrw".into()))?;
+            f.wr(0, &format!("(uint32_t)((c->mm[{s}] >> {}) & 0xFFFF)", 16 * (ins.immediate(2) & 3)))?;
+            return Ok(());
+        }
+        "PINSRW" => {
+            let d = mm_reg(f, 0).ok_or(Unsup("pinsrw".into()))?;
+            let v = if ins.op_kind(1) == OpKind::Memory { format!("(uint64_t)LD16({})", f.addr()?) } else { format!("(({}) & 0xFFFFull)", f.rd(1, None)?) };
+            let sh = 16 * (ins.immediate(2) & 3);
+            f.emit(format!("c->mm[{d}] = (c->mm[{d}] & ~(0xFFFFull << {sh})) | ({v} << {sh});"));
+            return Ok(());
+        }
+        // conversions between two packed floats in an xmm register and two int32 in an MMX register
+        "CVTPS2PI" | "CVTTPS2PI" | "CVTPD2PI" | "CVTTPD2PI" => {
+            let d = mm_reg(f, 0).ok_or(Unsup("cvt2pi".into()))?;
+            let src = if is_x(f, 1) { format!("c->x[{}]", f.xmm(1)?) } else { format!("XLD({}, {})", f.addr()?, ins.memory_size().size()) };
+            let helper = match m { "CVTPS2PI" => "CVTPS2DQ", "CVTTPS2PI" => "CVTTPS2DQ", "CVTPD2PI" => "CVTPD2DQ", _ => "CVTTPD2DQ" };
+            if !f.c.generic.contains(helper) {
+                return un("no helper");
+            }
+            f.emit(format!("{{ XMM t_ = {{0}}; x_{helper}(&t_, {src}); c->mm[{d}] = t_.q[0]; }}"));
+            return Ok(());
+        }
+        "CVTPI2PS" | "CVTPI2PD" => {
+            let d = f.xmm(0)?;
+            let v = src64(f, 1)?;
+            if m == "CVTPI2PS" {
+                f.emit(format!("{{ uint64_t v_ = {v}; c->x[{d}].f[0] = (float)(int32_t)v_; c->x[{d}].f[1] = (float)(int32_t)(v_ >> 32); }}"));
+            } else {
+                f.emit(format!("{{ uint64_t v_ = {v}; c->x[{d}].g[0] = (double)(int32_t)v_; c->x[{d}].g[1] = (double)(int32_t)(v_ >> 32); }}"));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    // the rest: dst mm, src mm/m64 (or an immediate shift count), through the SSE helper of the same name
+    let d = mm_reg(f, 0).ok_or(Unsup(format!("mmx {m} dst")))?;
+    let last = ins.op_count() - 1;
+    let imm = is_imm(ins.op_kind(last));
+    let name = match m { "PSHUFW" => "PSHUFLW", "PUNPCKHBW" => "PUNPCKLBW", "PUNPCKHWD" => "PUNPCKLWD", "PUNPCKHDQ" => "PUNPCKLDQ", x => x };
+    if !f.c.generic.contains(name) {
+        return un("no mmx helper");
+    }
+    if imm && SHIFTS.contains(&name) {
+        f.emit(format!("{{ XMM t_ = {{0}}; t_.q[0] = c->mm[{d}]; x_{name}(&t_, immx({})); c->mm[{d}] = t_.q[0]; }}", ins.immediate(last) & 0xFF));
+        return Ok(());
+    }
+    let src = if m == "PSHUFW" { src64(f, 1)? } else { src64(f, if imm { last - 1 } else { last })? };
+    let high = m.starts_with("PUNPCKH");
+    let (a, b) = if high { (format!("(c->mm[{d}] >> 32)"), format!("(({src}) >> 32)")) } else { (format!("c->mm[{d}]"), src.clone()) };
+    let res = if m.starts_with("PACK") { "(t_.q[0] & 0xFFFFFFFFull) | (t_.q[1] << 32)".to_string() } else { "t_.q[0]".to_string() };
+    if m == "PSHUFW" {
+        f.emit(format!("{{ XMM t_ = {{0}}; XMM s_ = {{0}}; s_.q[0] = {src}; x_{name}(&t_, s_, {}); c->mm[{d}] = t_.q[0]; }}", ins.immediate(last) & 0xFF));
+        return Ok(());
+    }
+    let immarg = if imm { format!(", {}", ins.immediate(last) & 0xFF) } else { String::new() };
+    f.emit(format!("{{ XMM t_ = {{0}}; XMM s_ = {{0}}; t_.q[0] = {a}; s_.q[0] = {b}; x_{name}(&t_, s_{immarg}); c->mm[{d}] = {res}; }}"));
     Ok(())
 }
 

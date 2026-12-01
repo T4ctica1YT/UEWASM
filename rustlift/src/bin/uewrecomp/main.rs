@@ -13,7 +13,7 @@ mod steamstub;
 
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -281,6 +281,17 @@ fn recompile(job: &Value) {
     }
     l.push("};".into());
     l.push(format!("const size_t rt_module_count = {};", lk.init_order.len()));
+    // per module (in rt_modules order): loaded on demand, and its dependencies (rt_modules indices, -1 after each list)
+    let lazy = lk.on_demand();
+    let pos: HashMap<usize, usize> = lk.init_order.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+    let flags: Vec<String> = lk.init_order.iter().map(|i| (lazy.contains(i) as u32).to_string()).collect();
+    l.push(format!("const unsigned char rt_module_lazy[] = {{{}, 0}};", flags.join(", ")));
+    let mut deps: Vec<String> = Vec::new();
+    for &i in &lk.init_order {
+        deps.extend(lk.dep_indices(i).iter().filter_map(|d| pos.get(d)).map(|p| p.to_string()));
+        deps.push("-1".into());
+    }
+    l.push(format!("const int rt_module_deps[] = {{{}}};", deps.join(", ")));
     let cb_list: Vec<String> = cbs.iter().chain(std::iter::once(&0)).map(|x| format!("0x{x:x}ull")).collect();
     l.push(format!("const uint64_t rt_tls_callbacks[] = {{{}}};", cb_list.join(", ")));
     // every implemented runtime function gets a thunk, so GetProcAddress and delay-loads find ones nothing imports

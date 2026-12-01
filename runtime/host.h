@@ -46,6 +46,14 @@ extern const size_t rt_thunk_count;
 extern const ModuleInfo rt_modules[];
 extern const size_t rt_module_count;
 extern const uint64_t rt_tls_callbacks[];
+/* modules loaded on demand (nothing the exe imports reaches them; they start at their first LoadLibrary), and each
+   module's dependencies as rt_modules indices, -1 after each module's list */
+extern const unsigned char rt_module_lazy[];
+extern const int rt_module_deps[];
+/* runs a module's TLS callbacks and DllMain once, its dependencies first; 0 for an address no module starts at */
+int rt_module_start(CPU* c, uint64_t base);
+/* the module has started (or starts with the process) */
+int rt_module_started(uint64_t base);
 extern const uint64_t IMAGE_LO, IMAGE_HI, GUEST_MEM_MB;
 extern uint64_t g_exe_base;
 

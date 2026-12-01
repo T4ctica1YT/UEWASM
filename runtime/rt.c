@@ -275,6 +275,20 @@ static uint64_t block_cap(uint64_t p)
     return len - 16;
 }
 
+/* a freed small block waits in a FIFO before it can be handed out again, as Windows' low-fragmentation heap does not
+   give a freed block straight back either: games that read an object shortly after freeing it (Shrek 2 renders its
+   previous movie's object while the next one opens) see what they saw on Windows instead of whatever took its place */
+enum { QUAR_N = 4096, QUAR_BYTES = 8 << 20 };
+static uint64_t quar[QUAR_N];
+static unsigned quar_head, quar_count;
+static uint64_t quar_bytes;
+static void bin_put(uint64_t blk)
+{
+    int k = (int)LD64(blk + 8);
+    heap_binned += 1ull << k;
+    ST64(blk + 16, bins[k]);
+    bins[k] = blk;
+}
 static void g_free_nl(uint64_t p)
 {
     if (!p) return;
@@ -283,9 +297,16 @@ static void g_free_nl(uint64_t p)
     if (k == BIG) { uint64_t len; if (g_pages_query(p - 16, &len)) { heap_held -= len; heap_big -= len; } g_pages_free(p - 16); return; }
     if (k < 4 || k > 15) return;
     heap_held -= 1ull << k;
-    heap_binned += 1ull << k;
-    ST64(p, bins[k]);
-    bins[k] = p - 16;
+    quar[(quar_head + quar_count) % QUAR_N] = p - 16;
+    quar_count++;
+    quar_bytes += 1ull << k;
+    while (quar_count > QUAR_N - 1 || quar_bytes > QUAR_BYTES) {
+        uint64_t old = quar[quar_head];
+        quar_head = (quar_head + 1) % QUAR_N;
+        quar_count--;
+        quar_bytes -= 1ull << (int)LD64(old + 8);
+        bin_put(old);
+    }
 }
 
 uint64_t g_calloc(uint64_t n)
@@ -771,7 +792,11 @@ void rt_call_ic(CPU* c, uint64_t t, IC* ic)
     GuestFn f = lookup_fn(t);
     if (f) {
         ic_fill(ic, t, f);
+        /* every 96 nested indirect calls the chain moves to a fresh host stack (sched_call_deep): recursions through
+           virtual calls, such as UE2 loading a class's long chain of fields, outgrow a browser's WebAssembly stack */
+        if (!(++c->ic_depth % 96) && sched_call_deep(c, t)) { c->ic_depth--; return; }
         f(c);
+        c->ic_depth--;
         return;
     }
 #ifndef UEW_THREADS
@@ -839,6 +864,7 @@ void rt_detach_all(CPU* c)
     done = 1;
     for (size_t i = rt_module_count; i-- > 0;) {
         const ModuleInfo* m = &rt_modules[i];
+        if (!rt_module_started(m->base)) continue;   /* loaded on demand and never loaded: never attached */
         if (m->is_dll && m->entry_rva) {
             uint64_t a[3] = { m->base, 0, 1 };
             rt_invoke(c, m->base + m->entry_rva, 3, a);
@@ -856,6 +882,7 @@ void rt_exit(int code)
     sched_exit_process(code);
 #else
     exit_code = code;
+    if (sched_is_main()) sched_cross_jump(&exit_jmp, 0);   /* from a deep chain, the main thread's own stack first */
     longjmp(exit_jmp, 1);
 #endif
 }
@@ -891,8 +918,25 @@ void rt_host_chain(const char* tag)
 #endif
 }
 
+/* ?peek=ADDR (hex): guest memory at ADDR when the runtime traps (and at each C++ exception ?sehdebug=1 logs), as UTF-16 and as ANSI text. For engines that keep
+   their error text in a buffer the log never got (UE2's GErrorHist, filled before Game.log is open) */
+void rt_peek(void)
+{
+    uint64_t a = (uint64_t)host_query_hex("peek");
+    if (!a) return;
+    char w[257], n[257];
+    int i = 0;
+    for (; i < 256; i++) { uint16_t ch = (uint16_t)LD16(a + 2ull * i); if (!ch) break; w[i] = ch >= 32 && ch < 127 ? (char)ch : '?'; }
+    w[i] = 0;
+    for (i = 0; i < 256; i++) { uint8_t ch = (uint8_t)LD8(a + (uint64_t)i); if (!ch) break; n[i] = ch >= 32 && ch < 127 ? (char)ch : '?'; }
+    n[i] = 0;
+    host_log("[peek] %llx as UTF-16: %s", (unsigned long long)a, w);
+    host_log("[peek] %llx as ANSI: %s", (unsigned long long)a, n);
+}
+
 void rt_trap(CPU* c, uint64_t pc, const char* what)
 {
+    rt_peek();
     ring_dump();
     rt_backtrace(c, "trap");
     host_log("[trap] %s at %llx (rsp=%llx rax=%llx rcx=%llx)", what, (unsigned long long)pc,
@@ -1388,22 +1432,48 @@ int rt_main(int argc, char** argv, const char* image_path)
     return exit_code;
 }
 
+/* DLL start-up as Windows does it: modules the exe imports (directly or not) at process start, dependencies first; the
+   rest at their first LoadLibrary. Starting a module that UE2 only loads later would run its static constructors before
+   the engine is ready for them (Shrek 2's driver DLLs registered names before Core's FName::StaticInit) */
+static unsigned char* mod_started;
+static void start_module(CPU* c, size_t i)
+{
+    if (!mod_started) mod_started = calloc(rt_module_count + 1, 1);
+    if (!mod_started || mod_started[i]) return;
+    mod_started[i] = 1;
+    const int* d = rt_module_deps;
+    for (size_t k = 0; k < i; k++) while (*d++ != -1) {}
+    for (; *d != -1; d++) if ((size_t)*d < rt_module_count) start_module(c, (size_t)*d);
+    const ModuleInfo* m = &rt_modules[i];
+    for (size_t k = 0; k < m->cb_count; k++) {
+        uint64_t a[3] = { m->base, 1, 0 };
+        rt_invoke(c, rt_tls_callbacks[m->cb_first + k], 3, a);
+    }
+    if (m->is_dll && m->entry_rva) {
+        uint64_t a[3] = { m->base, 1, 0 };
+        if (!(uint32_t)rt_invoke(c, m->base + m->entry_rva, 3, a)) host_log("[load] %s DllMain failed", m->name);
+    }
+}
+int rt_module_start(CPU* c, uint64_t base)
+{
+    for (size_t i = 0; i < rt_module_count; i++)
+        if (rt_modules[i].base == base) { start_module(c, i); return 1; }
+    return 0;
+}
+int rt_module_started(uint64_t base)
+{
+    for (size_t i = 0; i < rt_module_count; i++)
+        if (rt_modules[i].base == base) return !rt_module_lazy[i] || (mod_started && mod_started[i]);
+    return 1;
+}
+
 static int guest_main(void* arg)
 {
     CPU* c = arg;
     const ModuleInfo* exe = main_exe;
     if (setjmp(exit_jmp) == 0) {
-        for (size_t i = 0; i < rt_module_count; i++) {
-            const ModuleInfo* m = &rt_modules[i];
-            for (size_t k = 0; k < m->cb_count; k++) {
-                uint64_t a[3] = { m->base, 1, 0 };
-                rt_invoke(c, rt_tls_callbacks[m->cb_first + k], 3, a);
-            }
-            if (m->is_dll && m->entry_rva) {
-                uint64_t a[3] = { m->base, 1, 0 };
-                if (!(uint32_t)rt_invoke(c, m->base + m->entry_rva, 3, a)) host_log("[load] %s DllMain failed", m->name);
-            }
-        }
+        for (size_t i = 0; i < rt_module_count; i++)
+            if (!rt_module_lazy[i]) start_module(c, i);
         R(4) -= GP;
         STP(R(4), RET_SENTINEL);
         rt_call(c, exe->base + exe->entry_rva);
@@ -1438,7 +1508,7 @@ _Thread_local uint64_t rt_xfl = 2;
 
 /* setjmp/longjmp: lifted setjmp sites call rt_sj_slot and run a host setjmp in their own frame.
    Guest buffer layout is MSVC x64 _JUMP_BUFFER. */
-typedef struct { uint64_t jb, rip; jmp_buf host; } SjSlot;
+typedef struct { uint64_t jb, rip; int level; jmp_buf host; } SjSlot;
 static SjSlot sj[256];
 static unsigned sj_next;
 
@@ -1452,9 +1522,10 @@ jmp_buf* rt_sj_slot(CPU* c, uint64_t jb, uint64_t frame, uint64_t rip)
     ST16(jb + 92, 0x27F);
     for (int i = 0; i < 10; i++) memcpy(G2H(jb + 96 + 16ull * i), &c->x[6 + i], 16);
     for (unsigned i = 0; i < 256; i++)
-        if (sj[i].jb == jb) return &sj[i].host;
+        if (sj[i].jb == jb) { sj[i].level = sched_deep_level(); return &sj[i].host; }
     SjSlot* s = &sj[sj_next++ & 255];
     s->jb = jb;
+    s->level = sched_deep_level();
     return &s->host;
 }
 
@@ -1464,17 +1535,18 @@ jmp_buf* rt_sj_slot32(CPU* c, uint64_t jb, uint64_t rip)
 {
     (void)c;
     for (unsigned i = 0; i < 256; i++)
-        if (sj[i].jb == jb) { sj[i].rip = rip; return &sj[i].host; }
+        if (sj[i].jb == jb) { sj[i].rip = rip; sj[i].level = sched_deep_level(); return &sj[i].host; }
     SjSlot* s = &sj[sj_next++ & 255];
     s->jb = jb;
     s->rip = rip;
+    s->level = sched_deep_level();
     return &s->host;
 }
 
 static void sj_jump32(CPU* c, uint64_t t)
 {
     for (unsigned i = 0; i < 256; i++)
-        if (sj[i].jb && sj[i].rip == t && LD32(sj[i].jb + 0x14) == t) longjmp(sj[i].host, 1);
+        if (sj[i].jb && sj[i].rip == t && LD32(sj[i].jb + 0x14) == t) sched_cross_jump(&sj[i].host, sj[i].level);
     (void)c;
 }
 
@@ -1485,7 +1557,7 @@ static void sj_jump32(CPU* c, uint64_t t)
    its frame pointer), so the jump longjmps back to that host frame, which then runs the continuation (lifted as an
    entry point of its own) and returns for it: the host call stack matches the guest's again. */
 enum { EH_SLOTS = 256, EH_DEPTH = 16 };
-typedef struct { uint32_t frame, fn; jmp_buf host; } EhSlot;
+typedef struct { uint32_t frame, fn; int level; jmp_buf host; } EhSlot;
 typedef struct {
     int n, nd;
     uint32_t target;
@@ -1517,6 +1589,7 @@ jmp_buf* rt_eh_slot32(CPU* c, uint64_t frame, uint64_t fn)
     EhSlot* e = &t->s[t->n++];
     e->frame = (uint32_t)frame;
     e->fn = (uint32_t)fn;
+    e->level = sched_deep_level();
     return &e->host;
 }
 
@@ -1535,7 +1608,7 @@ static void eh_check(CPU* c, uint64_t target)
         while (t->nd && t->disp_sp[t->nd - 1] < e->frame) t->nd--;
         t->n = i + 1;
         t->target = (uint32_t)target;
-        longjmp(e->host, 1);
+        sched_cross_jump(&e->host, e->level);   /* the catching frame may be on an outer host stack */
     }
 }
 
@@ -1658,7 +1731,7 @@ void rt_sj_jump(CPU* c, uint64_t jb, uint64_t val)
         c->mxcsr = LD32(jb + 88);
         for (int k = 0; k < 10; k++) memcpy(&c->x[6 + k], G2H(jb + 96 + 16ull * k), 16);
         c->r[0] = val ? val : 1;
-        longjmp(sj[i].host, 1);
+        sched_cross_jump(&sj[i].host, sj[i].level);
     }
     rt_trap(c, LD64(jb + 80), "longjmp to an unknown setjmp buffer");
 }

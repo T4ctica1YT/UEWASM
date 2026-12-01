@@ -199,6 +199,51 @@ static void register_class_a(CPU* c)
     RET(k->atom);
 }
 HLE(RegisterClassA) { register_class_a(c); }
+
+/* GetClassInfo(Ex): the game's own classes, and the system's controls (UE2's Window.dll subclasses Edit, Button,
+   ListBox, RichEdit and the common controls at start-up, and asserts that each exists). A system control's window
+   procedure is DefWindowProc: these windows are never shown here, so subclassing them only has to chain somewhere */
+static const char* SYSTEM_CLASSES[] = { "button", "edit", "static", "listbox", "combobox", "comboboxex32", "scrollbar", "mdiclient",
+    "richedit", "richedit20a", "richedit20w", "richedit50w", "riched20", "msctls_trackbar32", "msctls_progress32",
+    "msctls_updown32", "msctls_statusbar32", "msctls_hotkey32", "syslistview32", "systreeview32", "systabcontrol32",
+    "toolbarwindow32", "tooltips_class32", "sysheader32", "sysanimate32", "sysdatetimepick32", "sysmonthcal32", "rebarwindow32",
+    "sysipaddress32", "syslink", "#32770", "#32768", 0 };
+uint64_t rt_thunk_by_name(const char* name);
+void hle_set_error(uint32_t e);
+static int class_info(CPU* c, const char* name, uint64_t atom, uint64_t namearg, uint64_t out, int ex)
+{
+    uint64_t proc = 0;
+    for (int i = 0; i < nclasses; i++)
+        if ((name[0] && !strcmp(classes[i].name, name)) || (atom && classes[i].atom == atom)) proc = classes[i].proc;
+    if (!proc && name[0]) {
+        char low[128];
+        size_t n = 0;
+        for (; name[n] && n + 1 < sizeof low; n++) low[n] = (char)(name[n] >= 'A' && name[n] <= 'Z' ? name[n] + 32 : name[n]);
+        low[n] = 0;
+        for (int i = 0; SYSTEM_CLASSES[i]; i++) if (!strcmp(low, SYSTEM_CLASSES[i])) proc = rt_thunk_by_name("DefWindowProcW");
+    }
+    if (!proc || !out) { hle_set_error(1411); return 0; }   /* ERROR_CLASS_DOES_NOT_EXIST */
+    /* WNDCLASS(EX): [size,] style, proc, class/window extra bytes, instance, icon, cursor, brush, menu, name[, small icon] */
+    uint32_t P = RT_G32 ? 4 : 8;
+    uint64_t p = out + (ex ? 4 : 0);
+    size_t total = ex ? (RT_G32 ? 48 : 80) : (RT_G32 ? 40 : 72);
+    memset(G2H(out + (ex ? 4 : 0)), 0, total - (ex ? 4 : 0));
+    ST32(p, 0x8 | 0x2 | 0x1);                                   /* CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW */
+    uint64_t q = (p + 4 + P - 1) & ~(uint64_t)(P - 1);         /* the proc sits pointer-aligned after style */
+    STP(q, proc);
+    q += P;
+    q += 8;                                                     /* cbClsExtra, cbWndExtra */
+    STP(q, g_exe_base);                                         /* hInstance */
+    q += 4ull * P;                                              /* icon, cursor, brush stay 0 */
+    q += P;                                                     /* menu name */
+    STP(q, namearg);                                            /* class name: the caller's own pointer (or atom) */
+    (void)c;
+    return 1;
+}
+HLE(GetClassInfoExW) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) wcopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 1)); }
+HLE(GetClassInfoExA) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) acopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 1)); }
+HLE(GetClassInfoW) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) wcopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 0)); }
+HLE(GetClassInfoA) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) acopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 0)); }
 HLE(RegisterClassExA) { register_class_a(c); }
 STUB(UnregisterClassW, 1)
 STUB(UnregisterClassA, 1)

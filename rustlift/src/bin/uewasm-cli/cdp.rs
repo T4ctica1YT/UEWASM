@@ -139,7 +139,10 @@ impl Browser {
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut c = Command::new(&exe);
         c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--hide-scrollbars"])
-            .arg(format!("--user-data-dir={}", dir.display())).args(args).arg("about:blank")
+            .arg(format!("--user-data-dir={}", dir.display())).args(args)
+            // UEWASM_BROWSER_FLAGS: extra flags for the test browser, space-separated (e.g. V8 stack sizes while debugging)
+            .args(std::env::var("UEWASM_BROWSER_FLAGS").unwrap_or_default().split_whitespace())
+            .arg("about:blank")
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         #[cfg(windows)]
         {

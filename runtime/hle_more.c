@@ -1181,3 +1181,63 @@ HLE(LoadStringA) { if (A3 && A4) ST8(A3, 0); RET(0); }
 STUB(RegDeleteKeyA, 0)
 STUB(CreateSymbolicLinkA, 0)
 STUB(CreateHardLinkA, 0)
+
+/* ---- the rest of what Unreal Engine 2's Window.dll, WinDrv and Game.exe import (Shrek 2 found them): mostly the
+   editor's menus and dialogs, which a game never opens, plus a few calls the game itself makes at start-up ---- */
+void hle_PostThreadMessageW(CPU*);
+void hle_DefWindowProcW(CPU*);
+void hle_GetTextExtentPoint32W(CPU*);
+void hle_StringFromGUID2(CPU*);
+HLE(PostThreadMessageA) { hle_PostThreadMessageW(c); }
+HLE(DefMDIChildProcW) { hle_DefWindowProcW(c); }
+HLE(DefMDIChildProcA) { hle_DefWindowProcW(c); }
+HLE(GetTextExtentPoint32A) { hle_GetTextExtentPoint32W(c); }
+HLE(GetCursor) { RET(0x10003); }                      /* the arrow cursor's handle */
+HLE(SetKeyboardState) { RET(1); }
+/* GetProcessWorkingSetSize(process, SIZE_T* min, SIZE_T* max): Windows' defaults */
+HLE(GetProcessWorkingSetSize) { if (A2) STP(A2, 200u << 10); if (A3) STP(A3, 1380u << 10); RET(1); }
+/* global atoms: a fresh one each time (string atoms run from 0xC000) */
+static uint32_t next_atom = 0xC000;
+HLE(GlobalAddAtomW) { RET(next_atom < 0xFFFF ? next_atom++ : 0); }
+HLE(GlobalAddAtomA) { RET(next_atom < 0xFFFF ? next_atom++ : 0); }
+HLE(GlobalDeleteAtom) { RET(0); }
+/* StringFromCLSID(clsid, LPOLESTR*): "{...}" in memory the caller frees with CoTaskMemFree */
+HLE(StringFromCLSID)
+{
+    uint64_t out = A2, s = g_alloc(80);
+    if (!out || !s) { RET(0x8007000E); return; }
+    CPU t = *c;
+    t.r[1] = A1; t.r[2] = s; t.r[8] = 39;               /* StringFromGUID2(clsid, buffer, 39), arguments as rt_hle32 widens them */
+    hle_StringFromGUID2(&t);
+    STP(out, s);
+    RET(0);
+}
+HLE(DrawTextA) { RET(16); }                             /* the height of one line of text */
+HLE(DrawTextExA) { RET(16); }
+HLE(ExtTextOutA) { RET(1); }
+HLE(DrawFocusRect) { RET(1); }
+HLE(DrawEdge) { RET(1); }
+HLE(SetROP2) { RET(13); }                               /* the previous mode: R2_COPYPEN */
+HLE(CreateDCA) { RET(0x70003); }                        /* as CreateDCW: the screen's device context */
+HLE(CreateDIBitmap) { RET(0x90007); }                  /* a bitmap handle, as CreateDIBSection gives: UE2's splash checks it is not NULL */
+/* menus: none are shown, so a menu has no items and changes to it succeed */
+static uint64_t next_menu = 0x7A000200;
+HLE(LoadMenuW) { RET(next_menu++); }
+HLE(LoadMenuA) { RET(next_menu++); }
+HLE(SetMenu) { RET(1); }
+HLE(GetSubMenu) { RET(0); }
+HLE(GetMenuItemCount) { RET(0); }
+HLE(GetMenuState) { RET(0xFFFFFFFFu); }                 /* no such item */
+HLE(GetMenuItemInfoW) { RET(0); }
+HLE(GetMenuItemInfoA) { RET(0); }
+HLE(SetMenuItemInfoW) { RET(1); }
+HLE(SetMenuItemInfoA) { RET(1); }
+HLE(InsertMenuItemA) { RET(1); }
+/* deferred window positions: windows here have no layout to batch */
+HLE(BeginDeferWindowPos) { RET(0x7B000001); }
+HLE(EndDeferWindowPos) { RET(1); }
+HLE(CreateDialogIndirectParamA) { RET(0); }
+HLE(GetDlgCtrlID) { RET(0); }
+HLE(ChooseColorA) { RET(0); }                           /* cancelled */
+HLE(Shell_NotifyIconA) { RET(1); }
+HLE(Shell_NotifyIconW) { RET(1); }

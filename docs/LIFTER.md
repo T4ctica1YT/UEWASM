@@ -79,6 +79,14 @@ sometimes does.
 - **Function boundaries.** Functions come from `.pdata`, exports, call targets and the jump tables the lifter can
   resolve. Nothing is lifted at run time: a call or jump to an address with no lifted function goes down
   `rt_call`'s slow path (`jump_slow` in `runtime/rt.c`) and shows up in the log.
+- **Computed jumps.** Besides jump tables, the lifter follows `and rX, mask; [shl rX, s;] neg rX; add rX, END; jmp rX`
+  (AMD's memcpy, copied into UE2's `appMemcpy`), which lands in a run of one-byte `movsd` before END, and tables read
+  with a negated index (`neg ecx; jmp [table + ecx*4]`, msvcr70's backward `memmove`), whose entries sit below the
+  table address.
+- **MMX.** The eight MMX registers are `c->mm[0..7]`, kept apart from the x87 stack they share on hardware (code of
+  that era runs `EMMS` before touching x87 again). Moves are direct; arithmetic reuses the SSE helper of the same name
+  on the values widened to 128 bits, with high unpacks and packs adjusted for the 64-bit layout. 3DNow! is not lifted:
+  CPUID does not report it, so code that checks takes its other paths.
 - **Self-modifying code.** Not supported. Packed code has to be unpacked at link time (SteamStub is), and protected
   executables aren't handled.
 
