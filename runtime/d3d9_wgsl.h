@@ -15,3 +15,5 @@ int d3d9_to_wgsl(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxWgsl
 int d3d9_reflect(const uint8_t* code, size_t size, DxWgsl* out);
 /* usage (0xFF = undeclared) and usage index of each vertex shader input register */
 int d3d9_vs_inputs(const uint8_t* code, size_t size, uint8_t usage[16], uint8_t index[16]);
+/* whether a vertex shader writes a fog value (oFog, or an output declared FOG) */
+int d3d9_vs_writes_fog(const uint8_t* code, size_t size);

@@ -927,3 +927,23 @@ int d3d9_vs_inputs(const uint8_t* code, size_t size, uint8_t usage[16], uint8_t 
     }
     return 1;
 }
+
+int d3d9_vs_writes_fog(const uint8_t* code, size_t size)
+{
+    if (size < 8 || (size & 3)) return 0;
+    const uint32_t* t = (const uint32_t*)code;
+    size_t n = size / 4;
+    if ((t[0] & 0xFFFF0000u) != 0xFFFE0000u) return 0;
+    int major = (int)((t[0] >> 8) & 0xFF);
+    for (size_t i = 1; i < n;) {
+        uint32_t tok = t[i], op = tok & 0xFFFF;
+        if (op == OP_END) break;
+        if (op == OP_COMMENT) { i += 1 + ((tok >> 16) & 0x7FFF); continue; }
+        size_t len = major >= 2 ? (tok >> 24) & 0xF : (size_t)(op == OP_DCL ? 2 : param_count_sm1(op) < 0 ? 0 : param_count_sm1(op));
+        if (op == OP_DCL && i + 2 < n) {
+            if (major >= 3 && reg_type(t[i + 2]) == RT_OUTPUT && (t[i + 1] & 0x1F) == 11) return 1;
+        } else if (len && i + 1 < n && reg_type(t[i + 1]) == RT_RASTOUT && (t[i + 1] & 0x7FF) == 1) return 1;
+        i += 1 + len;
+    }
+    return 0;
+}

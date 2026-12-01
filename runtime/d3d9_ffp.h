@@ -37,6 +37,10 @@ typedef struct {
     /* vertex blending: 0 off, 1/2/3 weights, 5 four weights, 255 tweening */
     int blend, blend_indexed;
     int clip_planes;                        /* bitmask of enabled user clip planes */
+    /* a game vertex shader feeds the pixel stages (D3D lets a shader replace either half of the pipeline): the pixel
+       shader reads every texture coordinate and both colours from it, and fog as its oFog factor (1 = no fog), only
+       when it writes one (shader_fog) */
+    int shader_vs, shader_fog;
 } FfpState;
 
 /* constant registers the generated shaders read (vec4 units), filled by update_ffp() in d3d9.c */

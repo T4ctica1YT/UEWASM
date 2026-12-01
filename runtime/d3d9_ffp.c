@@ -174,9 +174,16 @@ static void scan(const FfpState* f, FF* ff)
     /* the vertex and pixel shaders must number their output/input registers the same way: include only the texture
        coordinates and colours the declaration really has */
     int used[8];
-    for (int i = 0; i < 8; i++) used[i] = ff->tc[i] >= 0;
+    for (int i = 0; i < 8; i++) used[i] = ff->tc[i] >= 0 || f->shader_vs;
     int slot = 1;
     for (int i = 0; i < 8; i++) if (used[i]) ff->out_tc[i] = slot++;
+    if (f->shader_vs) {         /* the pixel half alone: inputs link to the game shader's outputs by semantic */
+        ff->out_col0 = slot++;
+        ff->out_col1 = slot++;
+        ff->out_fog = f->fog && f->shader_fog ? slot++ : -1;
+        ff->out_clip = -1;
+        return;
+    }
     ff->out_col0 = ((f->color_vertex && ff->col[0] >= 0) || ff->lit) ? slot++ : -1;
     ff->out_col1 = ((f->color_vertex && ff->col[1] >= 0) || (ff->lit && f->specular)) ? slot++ : -1;
     ff->out_fog = f->fog ? slot++ : -1;
@@ -660,7 +667,8 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
         tb_op(&b, D_T(3, MASK_X));
     }
     if (ff.out_fog >= 0) {
-        op2(&b, F_MOV, D_T(3, MASK_X), S_INX(ff.out_fog));
+        if (f->shader_vs) op3(&b, F_SUB, D_T(3, MASK_X), S_CX(L_ONE), S_INX(ff.out_fog));   /* oFog is the factor */
+        else op2(&b, F_MOV, D_T(3, MASK_X), S_INX(ff.out_fog));
         op4(&b, F_LRP, D_T(0, MASK_XYZ), S_TX(3), S_CONST(FFP_PS_FOG), S_T(0));
     }
     op2(&b, F_MOV, D_OC(0), S_T(0));
