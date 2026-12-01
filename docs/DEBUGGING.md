@@ -63,8 +63,9 @@ runtime traps and at each C++ exception `?sehdebug=1` logs:
 ```
 
 The peek also prints the first 32 dwords there, which shows a stack frame (the trap line gives `rsp`) or an object.
-`?scanval=<hex>` lists the guest addresses holding a dword when the runtime traps: scanning for a class's vtable
-finds its live objects (none means it was destroyed and its memory reused).
+`?scanval=<hex>` lists the guest addresses holding a dword when the runtime traps, each with the 16 dwords from there:
+scanning for a class's vtable finds its live objects and their fields (none means it was destroyed and its memory
+reused), and scanning for an object's address finds what points at it.
 
 `UEWASM_BROWSER_FLAGS` adds flags to the browser `uewasm-cli test` starts (space-separated), for example
 `--js-flags=--stack-size=30000` to see whether a `RangeError: Maximum call stack size exceeded` is deep recursion
