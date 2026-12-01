@@ -676,14 +676,251 @@ HLE(GdipCreateFromHDC) { if (A2) ST64(A2, 0); RET(6); }
 HLE(GdipDeleteGraphics) { RET(0); }
 HLE(GdipDrawImageRectI) { RET(6); }
 
-/* ---- audio compression manager: no codecs (games decode their own audio) ---- */
-HLE(acmFormatSuggest) { RET(512); }   /* ACMERR_NOTPOSSIBLE */
-HLE(acmStreamOpen) { if (A1) ST64(A1, 0); RET(512); }
-HLE(acmStreamSize) { RET(512); }
-HLE(acmStreamPrepareHeader) { RET(512); }
-HLE(acmStreamUnprepareHeader) { RET(512); }
-HLE(acmStreamConvert) { RET(512); }
-HLE(acmStreamClose) { RET(0); }
+/* ---- audio compression manager: the decoders Windows ships for game audio (MS ADPCM, IMA ADPCM) to 16-bit PCM, and
+   PCM to PCM (8/16-bit, mono/stereo, and sample rate by linear interpolation). Encoding to ADPCM is not offered: games
+   convert their own sounds to PCM, not the other way. ---- */
+enum { ACMERR_NOTPOSSIBLE = 512, MMSYSERR_INVALHANDLE = 5, MMSYSERR_INVALPARAM = 11 };
+typedef struct {
+    int used;
+    uint16_t stag, sch, sbits, salign, spb;     /* source: format tag, channels, bits, block align, samples per block */
+    uint32_t srate;
+    int16_t coef[32][2];                        /* MS ADPCM predictor coefficients */
+    int ncoef;
+    uint16_t dch, dbits, dalign;
+    uint32_t drate;
+} AcmStream;
+static AcmStream acm_s[64];
+
+static const int16_t MSADPCM_COEF[7][2] = { { 256, 0 }, { 512, -256 }, { 0, 0 }, { 192, 64 }, { 240, 0 }, { 460, -208 }, { 392, -232 } };
+static const int16_t MSADPCM_ADAPT[16] = { 230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230 };
+static const int16_t IMA_STEP[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411,
+    1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767 };
+static const int8_t IMA_INDEX[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+static int16_t clamp16(int v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
+
+/* WAVEFORMATEX at w: tag, channels, rate, avg bytes, block align, bits, then cbSize and the format's extra bytes */
+static int acm_read_src(AcmStream* s, uint64_t w)
+{
+    s->stag = (uint16_t)LD16(w); s->sch = (uint16_t)LD16(w + 2); s->srate = (uint32_t)LD32(w + 4);
+    s->salign = (uint16_t)LD16(w + 12); s->sbits = (uint16_t)LD16(w + 14);
+    if (!s->sch || s->sch > 2 || !s->srate) return 0;
+    if (s->stag == 1) return s->sbits == 8 || s->sbits == 16;
+    if (s->stag == 2) {
+        /* MS ADPCM: cbSize, wSamplesPerBlock, wNumCoef, then the coefficient pairs */
+        uint16_t extra = (uint16_t)LD16(w + 16);
+        s->spb = extra >= 2 ? (uint16_t)LD16(w + 18) : 0;
+        s->ncoef = extra >= 4 ? (int)LD16(w + 20) : 0;
+        if (s->ncoef < 7 || s->ncoef > 32 || extra < 4 + 4 * s->ncoef) {
+            s->ncoef = 7;
+            memcpy(s->coef, MSADPCM_COEF, sizeof MSADPCM_COEF);
+        } else {
+            for (int i = 0; i < s->ncoef; i++) { s->coef[i][0] = (int16_t)LD16(w + 22 + 4ull * i); s->coef[i][1] = (int16_t)LD16(w + 24 + 4ull * i); }
+        }
+        if (!s->spb) s->spb = (uint16_t)((s->salign - 7 * s->sch) * 8 / (4 * s->sch) + 2);
+        return s->salign > 7u * s->sch && s->sbits == 4;
+    }
+    if (s->stag == 0x11) {
+        /* IMA ADPCM: cbSize, wSamplesPerBlock */
+        s->spb = (uint16_t)LD16(w + 18);
+        if (!s->spb) s->spb = (uint16_t)((s->salign - 4 * s->sch) * 8 / (4 * s->sch) + 1);
+        return s->salign > 4u * s->sch && s->sbits == 4;
+    }
+    return 0;
+}
+static int acm_read_dst(AcmStream* s, uint64_t w)
+{
+    if (LD16(w) != 1) return 0;
+    s->dch = (uint16_t)LD16(w + 2); s->drate = (uint32_t)LD32(w + 4); s->dbits = (uint16_t)LD16(w + 14);
+    s->dalign = (uint16_t)(s->dch * s->dbits / 8);
+    if (!s->dch || s->dch > 2 || (s->dbits != 8 && s->dbits != 16) || !s->drate) return 0;
+    /* the ADPCM decoders keep channels and rate and give 16-bit samples, as Windows' do */
+    if (s->stag != 1 && (s->dch != s->sch || s->drate != s->srate || s->dbits != 16)) return 0;
+    return 1;
+}
+
+/* one MS ADPCM block to interleaved 16-bit samples; returns the frames written */
+static uint32_t msadpcm_block(const AcmStream* s, const uint8_t* in, uint32_t n, int16_t* out)
+{
+    int ch = s->sch, pred[2], delta[2], s1[2], s2[2];
+    if (n < 7u * ch) return 0;
+    const uint8_t* p = in;
+    for (int c = 0; c < ch; c++) pred[c] = *p++ < s->ncoef ? in[c] : 0;
+    for (int c = 0; c < ch; c++) { delta[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    for (int c = 0; c < ch; c++) { s1[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    for (int c = 0; c < ch; c++) { s2[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    uint32_t frames = s->spb, f = 0;
+    for (int c = 0; c < ch; c++) out[c] = (int16_t)s2[c];
+    for (int c = 0; c < ch; c++) out[ch + c] = (int16_t)s1[c];
+    f = 2;
+    uint32_t nib = 0, avail = (uint32_t)(in + n - p) * 2;
+    while (f < frames && nib + (uint32_t)ch <= avail) {
+        for (int c = 0; c < ch; c++, nib++) {
+            int code = (p[nib >> 1] >> ((nib & 1) ? 0 : 4)) & 15;
+            int sc = code & 8 ? code - 16 : code;
+            int pr = (s1[c] * s->coef[pred[c]][0] + s2[c] * s->coef[pred[c]][1]) >> 8;   /* an arithmetic shift, as Windows' decoder rounds */
+            int v = clamp16(pr + sc * delta[c]);
+            s2[c] = s1[c]; s1[c] = v;
+            delta[c] = delta[c] * MSADPCM_ADAPT[code] / 256;
+            if (delta[c] < 16) delta[c] = 16;
+            out[f * ch + c] = (int16_t)v;
+        }
+        f++;
+    }
+    return f;
+}
+/* one IMA ADPCM block: a header per channel, then 4-byte groups of eight samples per channel, low nibble first */
+static uint32_t imaadpcm_block(const AcmStream* s, const uint8_t* in, uint32_t n, int16_t* out)
+{
+    int ch = s->sch, smp[2], idx[2];
+    if (n < 4u * ch) return 0;
+    for (int c = 0; c < ch; c++) {
+        smp[c] = (int16_t)(in[4 * c] | in[4 * c + 1] << 8);
+        idx[c] = in[4 * c + 2] > 88 ? 88 : in[4 * c + 2];
+        out[c] = (int16_t)smp[c];
+    }
+    const uint8_t* p = in + 4 * ch;
+    uint32_t frames = s->spb, f = 1, groups = (uint32_t)(in + n - p) / (4u * ch);
+    for (uint32_t g = 0; g < groups && f < frames; g++) {
+        for (int c = 0; c < ch; c++) {
+            const uint8_t* q = p + (g * (uint32_t)ch + (uint32_t)c) * 4;
+            for (int k = 0; k < 8 && f + (uint32_t)k < frames; k++) {
+                int code = (q[k >> 1] >> ((k & 1) ? 4 : 0)) & 15, step = IMA_STEP[idx[c]];
+                int d = step >> 3;
+                if (code & 1) d += step >> 2;
+                if (code & 2) d += step >> 1;
+                if (code & 4) d += step;
+                smp[c] = clamp16(code & 8 ? smp[c] - d : smp[c] + d);
+                idx[c] += IMA_INDEX[code];
+                if (idx[c] < 0) idx[c] = 0;
+                if (idx[c] > 88) idx[c] = 88;
+                out[(f + (uint32_t)k) * (uint32_t)ch + (uint32_t)c] = (int16_t)smp[c];
+            }
+        }
+        f += 8;
+        if (f > frames) f = frames;
+    }
+    return f;
+}
+
+static AcmStream* acm_get(uint64_t h) { return h >= 1 && h <= 64 && acm_s[h - 1].used ? &acm_s[h - 1] : NULL; }
+/* destination bytes for n source bytes (and back), rounded the way the conversion produces them */
+static uint32_t acm_dst_bytes(const AcmStream* s, uint32_t n)
+{
+    if (s->stag != 1) return n / s->salign * s->spb * s->dalign;
+    uint64_t frames = n / (s->sch * s->sbits / 8);
+    return (uint32_t)((frames * s->drate + s->srate - 1) / s->srate * s->dalign);
+}
+static uint32_t acm_src_bytes(const AcmStream* s, uint32_t n)
+{
+    if (s->stag != 1) return (n / s->dalign + s->spb - 1) / s->spb * s->salign;
+    uint64_t frames = n / s->dalign;
+    return (uint32_t)(frames * s->srate / s->drate * (s->sch * s->sbits / 8));
+}
+
+HLE(acmStreamOpen)
+{
+    uint64_t out = A1, src = A3, dst = A4;
+    uint32_t flags = (uint32_t)ARG(8);
+    if (out) STP(out, 0);
+    if (!src || !dst) { RET(MMSYSERR_INVALPARAM); return; }
+    AcmStream t;
+    memset(&t, 0, sizeof t);
+    if (!acm_read_src(&t, src) || !acm_read_dst(&t, dst)) { RET(ACMERR_NOTPOSSIBLE); return; }
+    if (flags & 1) { RET(0); return; }               /* ACM_STREAMOPENF_QUERY */
+    for (int i = 0; i < 64; i++)
+        if (!acm_s[i].used) { acm_s[i] = t; acm_s[i].used = 1; if (out) STP(out, (uint64_t)i + 1); RET(0); return; }
+    RET(7);                                           /* MMSYSERR_NOMEM */
+}
+HLE(acmStreamClose) { AcmStream* s = acm_get(A1); if (s) s->used = 0; RET(s ? 0 : MMSYSERR_INVALHANDLE); }
+HLE(acmStreamSize)
+{
+    AcmStream* s = acm_get(A1);
+    if (!s || !A3) { RET(s ? MMSYSERR_INVALPARAM : MMSYSERR_INVALHANDLE); return; }
+    uint32_t n = (uint32_t)A2, r = ((uint32_t)A4 & 0xF) == 1 ? acm_src_bytes(s, n) : acm_dst_bytes(s, n);   /* ACM_STREAMSIZEF_DESTINATION */
+    ST32(A3, r);
+    RET(r ? 0 : ACMERR_NOTPOSSIBLE);
+}
+/* ACMSTREAMHEADER: cbStruct, fdwStatus, dwUser, pbSrc, cbSrcLength, cbSrcLengthUsed, dwSrcUser, pbDst, cbDstLength,
+   cbDstLengthUsed, dwDstUser (the user fields and buffers pointer-sized) */
+#define ASH_SRC(h) ((h) + (RT_G32 ? 12 : 16))
+#define ASH_SRCLEN(h) ((h) + (RT_G32 ? 16 : 24))
+#define ASH_SRCUSED(h) ((h) + (RT_G32 ? 20 : 28))
+#define ASH_DST(h) ((h) + (RT_G32 ? 28 : 40))
+#define ASH_DSTLEN(h) ((h) + (RT_G32 ? 32 : 48))
+#define ASH_DSTUSED(h) ((h) + (RT_G32 ? 36 : 52))
+HLE(acmStreamPrepareHeader) { if (!acm_get(A1) || !A2) { RET(MMSYSERR_INVALHANDLE); return; } ST32(A2 + 4, (uint32_t)LD32(A2 + 4) | 0x20000); RET(0); }
+HLE(acmStreamUnprepareHeader) { if (!acm_get(A1) || !A2) { RET(MMSYSERR_INVALHANDLE); return; } ST32(A2 + 4, (uint32_t)LD32(A2 + 4) & ~0x20000u); RET(0); }
+HLE(acmStreamConvert)
+{
+    AcmStream* s = acm_get(A1);
+    uint64_t h = A2;
+    if (!s || !h) { RET(MMSYSERR_INVALHANDLE); return; }
+    if (!(LD32(h + 4) & 0x20000)) { RET(0x201); return; }   /* ACMERR_UNPREPARED */
+    const uint8_t* in = (const uint8_t*)G2H(LDP(ASH_SRC(h)));
+    uint8_t* out = (uint8_t*)G2H(LDP(ASH_DST(h)));
+    uint32_t inlen = (uint32_t)LD32(ASH_SRCLEN(h)), outlen = (uint32_t)LD32(ASH_DSTLEN(h)), iu = 0, ou = 0;
+    if (s->stag != 1) {
+        int16_t* blk = malloc((size_t)s->spb * s->sch * 2);
+        while (blk && iu + s->salign <= inlen && ou + (uint32_t)s->spb * s->dalign <= outlen) {
+            uint32_t fr = s->stag == 2 ? msadpcm_block(s, in + iu, s->salign, blk) : imaadpcm_block(s, in + iu, s->salign, blk);
+            memcpy(out + ou, blk, (size_t)fr * s->dalign);
+            iu += s->salign; ou += fr * s->dalign;
+        }
+        free(blk);
+    } else {
+        /* PCM: each destination frame from the source position it maps to, interpolated linearly when the rate changes */
+        uint32_t sfb = s->sch * s->sbits / 8, sframes = inlen / sfb, dframes = outlen / s->dalign;
+        for (uint32_t f = 0; f < dframes; f++) {
+            uint64_t num = (uint64_t)f * s->srate;
+            uint32_t i0 = (uint32_t)(num / s->drate);
+            if (i0 >= sframes) break;
+            uint32_t frac = (uint32_t)(num % s->drate);
+            int v[2];
+            for (int c = 0; c < 2; c++) {
+                int sc = c < s->sch ? c : 0, a, b;
+                const uint8_t* p0 = in + (uint64_t)i0 * sfb, *p1 = in + (uint64_t)(i0 + 1 < sframes ? i0 + 1 : i0) * sfb;
+                if (s->sbits == 8) { a = (p0[sc] - 128) << 8; b = (p1[sc] - 128) << 8; }
+                else { a = (int16_t)(p0[2 * sc] | p0[2 * sc + 1] << 8); b = (int16_t)(p1[2 * sc] | p1[2 * sc + 1] << 8); }
+                v[c] = frac ? a + (int)(((int64_t)(b - a) * frac) / s->drate) : a;
+            }
+            if (s->dch == 1 && s->sch == 2) v[0] = (v[0] + v[1]) / 2;
+            for (int c = 0; c < s->dch; c++) {
+                int x = s->dch == 2 && s->sch == 1 ? v[0] : v[c];
+                if (s->dbits == 8) out[ou++] = (uint8_t)((x >> 8) + 128);
+                else { out[ou++] = (uint8_t)x; out[ou++] = (uint8_t)(x >> 8); }
+            }
+            iu = (uint32_t)(((uint64_t)(f + 1) * s->srate + s->drate - 1) / s->drate) * sfb;
+        }
+        if (iu > sframes * sfb) iu = sframes * sfb;
+    }
+    ST32(ASH_SRCUSED(h), iu);
+    ST32(ASH_DSTUSED(h), ou);
+    ST32(h + 4, (uint32_t)LD32(h + 4) | 0x10000);   /* ACMSTREAMHEADER_STATUSF_DONE */
+    RET(0);
+}
+/* the PCM format a source decodes to: ADPCM keeps channels and rate at 16 bits; PCM is offered as it is */
+HLE(acmFormatSuggest)
+{
+    uint64_t src = A2, dst = A3;
+    AcmStream t;
+    memset(&t, 0, sizeof t);
+    if (!src || !dst || (uint32_t)A4 < 16 || !acm_read_src(&t, src)) { RET(ACMERR_NOTPOSSIBLE); return; }
+    uint16_t bits = t.stag == 1 ? t.sbits : 16;
+    ST16(dst, 1); ST16(dst + 2, t.sch); ST32(dst + 4, t.srate);
+    ST32(dst + 8, t.srate * t.sch * bits / 8); ST16(dst + 12, (uint16_t)(t.sch * bits / 8)); ST16(dst + 14, bits);
+    if ((uint32_t)A4 >= 18) ST16(dst + 16, 0);
+    RET(0);
+}
+/* ACM_METRIC_MAX_SIZE_FORMAT (50): the largest format structure, MS ADPCM's with its seven coefficient pairs */
+HLE(acmMetrics)
+{
+    if ((uint32_t)A2 == 50 && A3) { ST32(A3, 50); RET(0); return; }
+    if (A3) ST32(A3, 0);
+    RET(ACMERR_NOTPOSSIBLE);
+}
 HLE(timeGetDevCaps) { if (A1 && (uint32_t)A2 >= 8) { ST32(A1, 1); ST32(A1 + 4, 1000000); } RET(0); }
 
 /* ---- DirectSound capture and enumeration: no microphones; one output device for enumeration ---- */
