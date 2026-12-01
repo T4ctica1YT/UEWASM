@@ -30,7 +30,8 @@ fn ordinal_name(dll: &str, n: u32) -> Option<&'static str> {
                           (111, "WSAGetLastError"), (112, "WSASetLastError"), (115, "WSAStartup"), (116, "WSACleanup"),
                           (151, "__WSAFDIsSet")],
         "dsound.dll" => &[(1, "DirectSoundCreate"), (2, "DirectSoundEnumerateA"), (3, "DirectSoundEnumerateW"),
-                          (6, "DirectSoundCaptureCreate"), (11, "DirectSoundCreate8"), (12, "DirectSoundCaptureCreate8")],
+                          (6, "DirectSoundCaptureCreate"), (7, "DirectSoundCaptureEnumerateA"), (8, "DirectSoundCaptureEnumerateW"),
+                          (11, "DirectSoundCreate8"), (12, "DirectSoundCaptureCreate8")],
         _ => return None,
     };
     t.iter().find(|e| e.0 == n).map(|e| e.1)

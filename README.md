@@ -361,6 +361,7 @@ uewtest gfx webgpu srgb      # the same on an sRGB swap chain (must not come out
 uewtest gfx webgpu d3d9      # the Direct3D 9 version (32-bit, Shader Model 3)
 uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, plain and lit point lists, gamma ramp)
 uewtest gfx webgpu d3d8 gamma   # the same with ?gamma=1: the test's dark gamma ramp applied, every checked pixel a quarter as bright
+uewtest mic                  # DirectSound capture: the web build with ?mic=1 and the browser's fake microphone must hear its tone
 uewtest isa --wasm           # ~1200 instruction forms on random inputs: real CPU vs recompiled, bit-exact
 uewtest web                  # game files over HTTP (raw and deflated, with and without Range) and saved progress
 uewtest net                  # real TCP, UDP, HTTPS (Schannel, libcurl-style checks, a full download) and hashing through WISP vs native
@@ -488,7 +489,13 @@ lists the primary driver and one output device, and buffers created with `DSBCAP
 rolloff, orientation and head-relative mode set each 3D buffer's volume and stereo pan; the sound cone (inside and
 outside angles, outside volume) quiets a source facing away, and the source's and listener's velocities shift its pitch
 (Doppler, scaled by the distance and Doppler factors). Deferred settings apply at once. Effects (`IDirectSoundFXGargle`
-and the like), EAX property sets and capture are not implemented.
+and the like) and EAX property sets are not implemented.
+
+Voice chat (UT2004's, for one) records through DirectSound capture. With `?mic=1` in the page address the build lists
+a "Web Microphone" capture device. Capture buffers (8/16-bit PCM, mono or stereo, at the game's rate) then fill from
+the browser's microphone, with `Lock`, the capture/read cursors, looping and position notifications. The browser asks
+for the microphone the first time a game creates a capture buffer. Without the switch there is no capture device
+(`DSERR_NODRIVER`), so a game turns voice chat off instead of the page asking for the microphone unprompted.
 
 The audio compression manager decodes the ADPCM formats Windows ships codecs for (MS ADPCM and IMA ADPCM, mono and
 stereo) to 16-bit PCM, bit for bit as Windows does, and converts PCM between 8 and 16 bits, mono and stereo, and sample
@@ -544,7 +551,7 @@ so there is no separate mode to pick. What differs:
   compatibility layer implement lighting, hardware skinning, texture-coordinate generation and transforms,
   cube/volume texture stages, point sprites and point lists, clip planes, fog, state blocks and texture palettes, but
   have not been verified against a retail build. DirectSound3D has distance, panning, cones and Doppler but no effects
-  or EAX. RT/N-patches and shader-drawn point lists are still unimplemented.
+  or EAX; voice-chat capture needs `?mic=1`. RT/N-patches and shader-drawn point lists are still unimplemented.
 - Unreal Engine 3 support: Rocket League plays offline matches and Dishonored reaches its main menu. Other UE3 games
   haven't been tried and may stop at a call nothing tested has needed yet. The Direct3D 9 layer has no hardware shadow
   maps, so UE3 falls back to its colour shadow maps.
