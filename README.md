@@ -130,8 +130,9 @@ Here are the games used for Testing and some screenshots of the tool working
 | Rocket League | ✅ Works (menus and offline matches, with readable UI text; needs about 7 GB of game memory, `--mem64`) | - | UE 3 (64-bit, D3D11) | PR 0.1.4 |
 | Meccha Chameleon | ✅ Works (menus, cloud save, hosting a lobby and playing in it; EOS and Steam stand-ins) | ~35 FPS | UE 5 | Unreleased (after 0.1.4) |
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
+| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays the DreamWorks intro movie; stops opening the second movie | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
 
-Unreal Engine 2 is not in this table yet: the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
+Shrek 2 is the first retail Unreal Engine 2 game run (see the table); beyond it, the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
 sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, but have not been
 verified against a retail build. See
@@ -506,6 +507,22 @@ rates (rate changes by linear interpolation): `acmStreamOpen`, `acmStreamSize`, 
 frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a windowed device keeps the ramp without
 applying it; `?gamma=1` in the page address applies it to a windowed game too. `GetGammaRamp` returns the ramp set, or
 the identity before one is.
+
+Getting a retail UE2 game (Shrek 2) running took several fixes that any game of its era benefits from:
+
+- DLLs the exe does not import (UE2's drivers and package DLLs) start at their first `LoadLibrary`, as on Windows,
+  instead of at process start. Their static constructors registered names before Core had initialised, and UE2
+  stopped with `Hardcoded name 0 was duplicated`.
+- MMX is lifted: UE2's `appMemcpy` takes its MMX/`movntq` path whenever the CPU has SSE, as Bink and Pixomatic do too.
+  The lifter also follows the computed jump of AMD's memcpy (`neg ecx; add ecx, END; jmp ecx` into a run of `movsd`),
+  and jump tables indexed with a negated count (msvcr70's backward `memmove`).
+- Deep call chains move to a fresh host stack: UE2 loads a class's fields recursively, deeper than a browser's ~1 MB
+  WebAssembly stack. Every 96 nested indirect calls the chain continues on a new coroutine; an exception caught on an
+  outer stack unwinds the inner ones first.
+- `IDirect3DSurface8` has its own vtable (it is not a resource in D3D8), D3D8/D3D9 render targets refuse `LockRect`
+  unless created lockable, `DirectDrawCreate` answers with an `IDirectDraw7` that reports video memory,
+  `GetClassInfoEx` knows the system controls, the rich edit DLLs load as stand-ins, and freed heap blocks wait in a
+  short queue before reuse, as Windows' low-fragmentation heap does.
 
 Joysticks: UE2's WinDrv reads its joystick through winmm (`joyGetPosEx`) or DirectInput, and both now see the
 browser's gamepads (the same ones XInput reads). winmm joysticks 0-3 report the left stick as X/Y, the triggers as Z,

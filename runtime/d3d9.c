@@ -135,6 +135,7 @@ typedef struct D9 {
     int pal_valid;
     /* depth surfaces: same-format stand-ins sized to smaller render targets (WebGPU wants equal sizes) */
     struct D9* alias[4];
+    int unlockable;             /* a render target created without Lockable (or the back buffer without the lockable flag) */
     int dead;
 } D9;
 
@@ -326,6 +327,7 @@ static struct {
     uint16_t gamma[3][256];         /* SetGammaRamp: D3DGAMMARAMP red, green, blue */
     int gamma_on;                   /* the ramp is not the identity, so presents go through the gamma pass */
     int windowed;                   /* D3DPRESENT_PARAMETERS.Windowed: D3D applies the gamma ramp only in fullscreen */
+    int bb_lockable;                /* D3DPRESENTFLAG_LOCKABLE_BACKBUFFER */
     int swvp;                       /* SetSoftwareVertexProcessing: accepted, the same pipeline runs either way */
     float xf[512][16];              /* SetTransform: view=2, projection=3, texture0-7=16-23, world=256-511 */
     int xf_dirty;
@@ -1252,6 +1254,7 @@ static void present_params(uint64_t pp)
     S.ds_fmt = auto_ds ? (uint32_t)LD32(pp + hw + GP + 8) : 0;
     memcpy(S.pp, G2H(pp), RT_G32 ? 56 : 64);
     S.windowed = LD32(pp + hw + GP) != 0;
+    S.bb_lockable = (LD32(pp + hw + GP + 12) & 1) != 0;
 }
 
 static uint64_t new_surface(uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage, uint32_t pool)
@@ -1267,6 +1270,7 @@ static void make_backbuffer(void)
     if (S.backbuf) { ST32(S.backbuf + 8, 0); doom(S.backbuf); }
     if (S.autodepth) { ST32(S.autodepth + 8, 0); doom(S.autodepth); }
     S.backbuf = new_surface(S.bb_w, S.bb_h, S.bb_fmt, 1, POOL_DEFAULT);
+    if (S.backbuf && D(S.backbuf)) D(S.backbuf)->unlockable = !S.bb_lockable;
     S.autodepth = S.ds_fmt ? new_surface(S.bb_w, S.bb_h, S.ds_fmt, 2, POOL_DEFAULT) : 0;
     /* the device keeps its own references (internal, never reaching zero from game releases) */
     if (S.backbuf) ST32(S.backbuf + 8, 1000000);
@@ -1573,6 +1577,22 @@ static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t ba
     }
     host_log("[d3d9t]   vc6 %g %g %g %g | vc7 %g %g %g %g | vc9 %g %g %g %g | vc13 %g %g %g %g", vc[24], vc[25], vc[26], vc[27],
              vc[28], vc[29], vc[30], vc[31], vc[36], vc[37], vc[38], vc[39], vc[52], vc[53], vc[54], vc[55]);
+    if (!S.vs && !S.ps) {
+        /* the fixed-function path: its declaration, viewport and world/view/projection matrices */
+        char dl[256] = "";
+        int m = 0;
+        for (uint32_t i = 0; S.decl && i < S.decl->n && m < 200; i++)
+            m += snprintf(dl + m, sizeof dl - m, " %u:%u/%u@%u", S.decl->e[i].usage, S.decl->e[i].index, S.decl->e[i].type, S.decl->e[i].offset);
+        host_log("[d3d9t]   ffp decl%s stride %u | vp %d %d %u %u %g-%g | tss0 op %u a1 %u a2 %u", dl, S.vb_stride[0], (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3],
+                 f32of(S.vp[4]), f32of(S.vp[5]), S.tss[0][1], S.tss[0][2], S.tss[0][3]);
+        const int ids[3] = { 256, 2, 3 };
+        const char* nm[3] = { "world", "view", "proj" };
+        for (int k = 0; k < 3; k++) {
+            const float* x = S.xf[ids[k]];
+            host_log("[d3d9t]   %s %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g", nm[k], x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7],
+                     x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15]);
+        }
+    }
 }
 
 static void do_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, int indexed, uint32_t instances)
@@ -2517,6 +2537,7 @@ static void dev_create_ib(CPU* c) { make_buffer(c, O_IB); }
 static void dev_create_rt(CPU* c)
 {
     uint64_t o = new_surface((uint32_t)A2, (uint32_t)A3, (uint32_t)A4, 1, POOL_DEFAULT);
+    if (o && D(o)) D(o)->unlockable = !(uint32_t)ARG(7);   /* Lockable */
     out_obj(ARG(8), o);
     RET(o ? D3D_OK : D3DERR_INVALIDCALL);
 }
@@ -2563,6 +2584,9 @@ static void read_sub(D9* t, uint32_t face, uint32_t level, uint64_t dst, uint32_
 static void lock_rect(CPU* c, D9* t, uint32_t face, uint32_t level, uint64_t out, uint64_t rect, uint32_t flags)
 {
     if (!t || !out || level >= t->levels || face >= t->faces) { RET(D3DERR_INVALIDCALL); return; }
+    /* as in D3D: a render target made without Lockable, and the back buffer without D3DPRESENTFLAG_LOCKABLE_BACKBUFFER,
+       refuse LockRect (UE2's D3DDrv tries to clear its render target this way and takes the refusal in its stride) */
+    if (t->unlockable) { RET(D3DERR_INVALIDCALL); return; }
     uint64_t p = sub_mem(t, face, level);
     if (!p) { RET(0x8007000Eu); return; }
     uint32_t pitch = d9_pitch(t, level);

@@ -576,6 +576,12 @@ impl Program {
     /// next thing the function takes the address of) and its entries must all land inside the function: every one up
     /// to the bound, or (no compare bounds it) at least two in a row
     fn jump_table(&mut self, r: u64, end: u64, insns: &[Instruction], seed: Option<(Register, u64, u64)>) -> BTreeSet<u64> {
+        if seed.is_none() {
+            let t = self.computed_jump(r, end, insns);
+            if !t.is_empty() {
+                return t;
+            }
+        }
         let mut targets = BTreeSet::new();
         let mut bound: Option<u64> = None;
         let mut load: Option<Instruction> = None;
@@ -654,13 +660,21 @@ impl Program {
                     while p < tb && tb - p <= 4096 && ok(p) { targets.insert(self.u32_at(p as usize) as u64); p = p.wrapping_sub(4); }
                     continue;
                 }
+                // a negated index (memmove's backward copy: neg ecx; jmp [table + ecx*4]) reads the entries below the
+                // table address, from the slot at it down to bound - 1 slots before it
+                let idx = ins.memory_index().full_register();
+                let negated = insns.iter().any(|x| mn(x) == "NEG" && x.op_count() == 1 && x.op0_kind() == OpKind::Register
+                    && x.op0_register().full_register() == idx && x.ip() < ins.ip());
                 for n in 0..bound.unwrap_or(1024) {
-                    let p = tbl as usize + 4 * n as usize;
-                    if p + 4 > img.len() {
+                    let p = if negated { tbl - 4 * n as i64 } else { tbl + 4 * n as i64 };
+                    if p < 0 || p as usize + 4 > img.len() {
                         break;
                     }
-                    let t = self.u32_at(p) as u64;
+                    let t = self.u32_at(p as usize) as u64;
                     if !self.in_code(t) {
+                        if negated && n == 0 {
+                            continue;   /* a negated count of 0 may never be used, and its slot may be anything */
+                        }
                         break;
                     }
                     targets.insert(t);
@@ -735,6 +749,54 @@ impl Program {
             }
         }
         targets
+    }
+
+    /// a jump computed into a run of equal-sized instructions instead of through a table, as AMD's optimisation guide's
+    /// memcpy does (and UE2's appMemcpy, which copies it): `and rX, mask; [shl rX, s;] neg rX; add rX, END; jmp rX`
+    /// lands `v << s` bytes before END for every v up to mask (the tail of an unrolled run of one-byte movsd). The
+    /// targets must all be code near the jump; ones past the function's end become entries of their own (tail calls)
+    fn computed_jump(&self, r: u64, end: u64, insns: &[Instruction]) -> BTreeSet<u64> {
+        let none = BTreeSet::new();
+        let Some((j, rest)) = insns.split_last() else { return none };
+        if j.op_count() != 1 || j.op0_kind() != OpKind::Register {
+            return none;
+        }
+        let x = j.op0_register().full_register();
+        let same = |ins: &Instruction| ins.op_count() >= 1 && ins.op0_kind() == OpKind::Register && ins.op0_register().full_register() == x;
+        let mut it = rest.iter().rev();
+        let Some(add) = it.next() else { return none };
+        if !(mn(add) == "ADD" && same(add) && add.op_count() == 2 && crate::func::is_imm(add.op_kind(1))) {
+            return none;
+        }
+        let base = if self.m.bits == 32 { add.immediate(1) & 0xFFFF_FFFF } else { add.immediate(1) };
+        let Some(neg) = it.next() else { return none };
+        if !(mn(neg) == "NEG" && same(neg)) {
+            return none;
+        }
+        let mut shift = 0u32;
+        let mut mask: Option<u64> = None;
+        for ins in it.take(3) {
+            let m = mn(ins);
+            if m == "SHL" && same(ins) && ins.op_count() == 2 && crate::func::is_imm(ins.op_kind(1)) && shift == 0 {
+                shift = ins.immediate(1) as u32;
+            } else if m == "AND" && same(ins) && ins.op_count() == 2 && crate::func::is_imm(ins.op_kind(1)) {
+                mask = Some(ins.immediate(1));
+                break;
+            } else if same(ins) {
+                return none;   /* something else sets rX first: not this shape */
+            }
+        }
+        let Some(mask) = mask.filter(|&m| m < 256 && shift < 5) else { return none };
+        let mut out = BTreeSet::new();
+        for v in 0..=mask {
+            let t = base.wrapping_sub(v << shift);
+            let _ = end;
+            if !self.in_code(t) || t < r || t > j.ip() + 0x1000 {
+                return none;
+            }
+            out.insert(t);
+        }
+        out
     }
 
     /// clang/rustc relative switch whose table base was loaded long before the dispatch (ahead of a loop, say) and so

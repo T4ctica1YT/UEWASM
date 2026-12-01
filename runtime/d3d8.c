@@ -59,7 +59,8 @@ static uint32_t d9_release(uint64_t o)
 static uint64_t d9_call(uint64_t obj, int slot, const uint64_t* a, int n)
 {
     ComKind* k = obj ? com_kind(obj) : NULL;
-    if (!k || slot < 0 || slot >= k->nslots || !k->slots[slot]) return 0;
+    /* no D3D9 object (or method) behind the wrapper: fail, never report success with the outputs unwritten */
+    if (!k || slot < 0 || slot >= k->nslots || !k->slots[slot]) return D3DERR_INVALIDCALL;
     CPU c;
     memset(&c, 0, sizeof c);
     c.r[1] = obj;
@@ -165,8 +166,9 @@ static const uint8_t A_DEV[97] = {
 };
 static const uint8_t A_TEX[19] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 2, 1, 1, 3, 3, 5, 2, 2 };
 static const uint8_t A_CUBE[19] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 2, 1, 1, 3, 4, 6, 3, 3 };
-static const uint8_t A_VOL[18] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 2, 1, 1, 3, 5, 2, 2 };
-static const uint8_t A_SURF[17] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 3, 2, 4, 1, 2, 2 };
+static const uint8_t A_VOL[19] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 2, 1, 1, 3, 3, 5, 2, 2 };
+/* IDirect3DSurface8 is not a resource in D3D8: after the private data come GetContainer, GetDesc, LockRect, UnlockRect */
+static const uint8_t A_SURF[11] = { 3, 1, 1, 2, 5, 4, 2, 3, 2, 4, 1 };
 static const uint8_t A_BUF[14] = { 3, 1, 1, 2, 5, 4, 2, 2, 1, 1, 1, 5, 1, 2 };
 static const uint8_t A_SC[9] = { 3, 1, 1, 5, 4, 3, 2, 2, 2 };
 
@@ -1089,8 +1091,7 @@ static void d8_surf_get_desc(CPU* c)
 static void d8_surf_lock(CPU* c) { uint64_t a[3] = { A2, A3, A4 }; RET(d9_call(d8_hidden(THIS), 13, a, 3)); }
 static void d8_surf_unlock(CPU* c) { RET(d9_call(d8_hidden(THIS), 14, NULL, 0)); }
 static void d8_surf_container(CPU* c) { uint64_t a[2] = { A2, A3 }; RET(d9_call(d8_hidden(THIS), 11, a, 2)); }
-static void d8_surf_dc(CPU* c) { if (A2) ST32(A2, 0); RET(D3DERR_INVALIDCALL); }
-static void d8_surf_release_dc(CPU* c) { (void)c; RET(D3D_OK); }
+static void d8_invalid(CPU* c) { (void)c; RET(D3DERR_INVALIDCALL); }
 
 static void d8_buf_lock(CPU* c) { uint64_t a[4] = { A2, A3, A4, ARG(5) }; RET(d9_call(d8_hidden(THIS), 11, a, 4)); }
 static void d8_buf_unlock(CPU* c) { RET(d9_call(d8_hidden(THIS), 12, NULL, 0)); }
@@ -1146,7 +1147,7 @@ static void d8_setup(void)
     static const char* names[] = { "IDirect3D8", "IDirect3DDevice8", "IDirect3DTexture8", "IDirect3DCubeTexture8",
                                    "IDirect3DVolumeTexture8", "IDirect3DSurface8", "IDirect3DVertexBuffer8",
                                    "IDirect3DIndexBuffer8", "IDirect3DSwapChain8" };
-    static const int counts[] = { 16, 97, 19, 19, 18, 17, 14, 14, 9 };
+    static const int counts[] = { 16, 97, 19, 19, 19, 11, 14, 14, 9 };
     static const uint8_t* args[] = { A_D3D, A_DEV, A_TEX, A_CUBE, A_VOL, A_SURF, A_BUF, A_BUF, A_SC };
     for (int i = 0; i < 9; i++) {
         all[i]->name = names[i];
@@ -1205,9 +1206,10 @@ static void d8_setup(void)
     }
     K_D8Tex.slots[15] = d8_tex_surface; K_D8Tex.slots[16] = d8_tex_lock; K_D8Tex.slots[17] = d8_tex_unlock; K_D8Tex.slots[18] = d8_tex_dirty;
     K_D8Cube.slots[15] = d8_cube_surface; K_D8Cube.slots[16] = d8_cube_lock; K_D8Cube.slots[17] = d8_cube_unlock; K_D8Cube.slots[18] = d8_cube_dirty;
-    K_D8Vol.slots[15] = d8_vol_lock; K_D8Vol.slots[16] = d8_vol_unlock; K_D8Vol.slots[17] = d8_tex_dirty;
-    K_D8Surf.slots[11] = d8_surf_container; K_D8Surf.slots[12] = d8_surf_get_desc; K_D8Surf.slots[13] = d8_surf_lock;
-    K_D8Surf.slots[14] = d8_surf_unlock; K_D8Surf.slots[15] = d8_surf_dc; K_D8Surf.slots[16] = d8_surf_release_dc;
+    /* IDirect3DVolumeTexture8: GetLevelDesc, GetVolumeLevel (no volume objects behind it here), LockBox, UnlockBox, AddDirtyBox */
+    K_D8Vol.slots[15] = d8_invalid; K_D8Vol.slots[16] = d8_vol_lock; K_D8Vol.slots[17] = d8_vol_unlock; K_D8Vol.slots[18] = d8_tex_dirty;
+    K_D8Surf.slots[7] = d8_surf_container; K_D8Surf.slots[8] = d8_surf_get_desc; K_D8Surf.slots[9] = d8_surf_lock;
+    K_D8Surf.slots[10] = d8_surf_unlock;
     K_D8VB.slots[11] = d8_buf_lock; K_D8VB.slots[12] = d8_buf_unlock; K_D8VB.slots[13] = d8_buf_desc;
     K_D8IB.slots[11] = d8_buf_lock; K_D8IB.slots[12] = d8_buf_unlock; K_D8IB.slots[13] = d8_buf_desc;
     K_D8SC.slots[3] = d8_sc_present; K_D8SC.slots[4] = d8_sc_backbuffer; K_D8SC.slots[5] = d8_sc_raster;

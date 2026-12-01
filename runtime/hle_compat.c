@@ -230,9 +230,6 @@ HLE(AttachThreadInput) { RET(1); }
 HLE(SetClassLongPtrW) { RET(0); }
 HLE(SetClassLongPtrA) { RET(0); }
 HLE(SetClassLongW) { RET(0); }
-HLE(GetClassInfoExW) { hle_set_error(1411); RET(0); }
-HLE(GetClassInfoExA) { hle_set_error(1411); RET(0); }
-HLE(GetClassInfoW) { hle_set_error(1411); RET(0); }
 HLE(SetDlgItemTextA) { hle_set_error(1421); RET(0); }
 HLE(SendDlgItemMessageW) { RET(0); }
 HLE(SendDlgItemMessageA) { RET(0); }

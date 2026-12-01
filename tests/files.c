@@ -26,7 +26,9 @@ int main(void)
     printf("\n");
 
     WIN32_FILE_ATTRIBUTE_DATA a;
-    printf("attr ok %d size %lu\n", GetFileAttributesExW(L"Saved\\Config\\Game.ini", GetFileExInfoStandard, &a), a.nFileSizeLow);
+    /* the call before the printf: 32-bit MSVC evaluates arguments right to left and would read the size first */
+    BOOL attr_ok = GetFileAttributesExW(L"Saved\\Config\\Game.ini", GetFileExInfoStandard, &a);
+    printf("attr ok %d size %lu\n", attr_ok, a.nFileSizeLow);
 
     for (int i = 0; i < 3; i++) {
         wchar_t name[64];

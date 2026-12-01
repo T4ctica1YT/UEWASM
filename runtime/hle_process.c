@@ -371,6 +371,8 @@ static void cxx_describe(uint64_t args, uint32_t n)
     if (!guest_ptr(td)) return;
     const char* type = GSTR(td + 2 * GP);
     host_log("[seh] C++ exception %.120s (object %llx)", type, (unsigned long long)obj);
+    void rt_peek(void);
+    rt_peek();
     if (!guest_ptr(obj)) return;
     /* a thrown string (Unreal's appThrowf throws its TCHAR buffer): .PA_W / .PB_W wide, .PAD / .PBD narrow */
     int wide = !strcmp(type, ".PA_W") || !strcmp(type, ".PB_W"), narrow = !strcmp(type, ".PAD") || !strcmp(type, ".PBD");

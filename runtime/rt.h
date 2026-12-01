@@ -34,6 +34,10 @@ typedef struct CPU {
     double st[8];
     uint32_t ftop, fsw, fcw;
     uint32_t df;   /* direction flag: string instructions step backwards */
+    /* MMX registers (32-bit guests). Kept apart from the x87 stack they alias on hardware: code of the MMX era does not
+       mix the two without EMMS, and nothing here reads one as the other */
+    uint64_t mm[8];
+    uint32_t ic_depth;      /* nested indirect calls, for moving deep chains to a fresh host stack */
 } CPU;
 
 typedef void (*GuestFn)(CPU* __restrict);

@@ -281,6 +281,25 @@ static int ov_port(CPU* c, Handle* x, uint64_t ov, size_t n, int ok)
     return 1;
 }
 
+/* ?gamelog=1: what a game writes to its .log files (Unreal's Game.log, UE3/4's Launch.log) also goes to the page's console,
+   one line at a time, ANSI or UTF-16 as the game writes it, so a web build's own error report can be read */
+static void gamelog(const Handle* x, const uint8_t* p, size_t n)
+{
+    static int on = -1;
+    static char line[1024];
+    static size_t len;
+    if (on < 0) on = host_query_flag("gamelog");
+    size_t pl = strlen(x->path);
+    if (!on || pl < 4 || strcmp(x->path + pl - 4, ".log")) return;
+    int wide = n >= 2 && (p[1] == 0 || (p[0] == 0xFF && p[1] == 0xFE));
+    for (size_t i = 0; i < n; i += wide ? 2 : 1) {
+        unsigned ch = wide && i + 1 < n ? (unsigned)(p[i] | p[i + 1] << 8) : p[i];
+        if (ch == 0xFEFF || ch == 13) continue;
+        if (ch == 10 || len + 1 >= sizeof line) { line[len] = 0; if (len) host_log("[gamelog] %s", line); len = 0; if (ch == 10) continue; }
+        line[len++] = ch < 0x80 ? (char)ch : '?';
+    }
+}
+
 HLE(WriteFile)
 {
     uint64_t h = A1, buf = A2, n = A3 & 0xFFFFFFFF, written = A4, ov = ARG(5);
@@ -290,6 +309,7 @@ HLE(WriteFile)
     if (!x || x->kind != H_FILE) { set_error(6); RET(0); return; }
     ov_seek(x, ov);
     size_t w = fwrite(G2H(buf), 1, (size_t)n, x->f);
+    gamelog(x, G2H(buf), w);
     if (written) ST32(written, w);
     ov_done(ov, w);
     if (ov_port(c, x, ov, w, 1)) return;
@@ -347,7 +367,15 @@ HLE(ReadFile)
     Handle* x = hget(h);
     if (!x || x->kind != H_FILE) { set_error(6); RET(0); return; }
     ov_seek(x, ov);
+    long at = file_trace > 0 ? ftell(x->f) : 0;
     size_t r = fread(G2H(buf), 1, (size_t)n, x->f);
+    if (file_trace > 0) {
+        /* the first reads of each file, and every short one */
+        static char last[600];
+        static int count;
+        if (strcmp(last, x->path)) { snprintf(last, sizeof last, "%s", x->path); count = 0; }
+        if (count++ < 4 || r < n) host_log("[file] read %s at %ld: %llu of %llu", x->path, at, (unsigned long long)r, (unsigned long long)n);
+    }
     if (got) ST32(got, r);
     ov_done(ov, r);
     if (ov_port(c, x, ov, r, r || !n)) return;
