@@ -130,7 +130,7 @@ Here are the games used for Testing and some screenshots of the tool working
 | Rocket League | ✅ Works (menus and offline matches, with readable UI text; needs about 7 GB of game memory, `--mem64`) | - | UE 3 (64-bit, D3D11) | PR 0.1.4 |
 | Meccha Chameleon | ✅ Works (menus, cloud save, hosting a lobby and playing in it; EOS and Steam stand-ins) | ~35 FPS | UE 5 | Unreleased (after 0.1.4) |
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
-| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays the DreamWorks intro movie; stops opening the second movie | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
+| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays the DreamWorks intro movie; stops when the second movie opens (D3DDrv draws the first movie's destroyed object) | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
 
 Shrek 2 is the first retail Unreal Engine 2 game run (see the table); beyond it, the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point

@@ -922,6 +922,13 @@ void rt_host_chain(const char* tag)
    their error text in a buffer the log never got (UE2's GErrorHist, filled before Game.log is open) */
 void rt_peek(void)
 {
+    /* ?scanval=V (hex): the dword-aligned guest addresses holding V (an object's vtable, say), to peek at next */
+    uint32_t sv = (uint32_t)host_query_hex("scanval");
+    if (sv) {
+        int hits = 0;
+        for (uint64_t p = 0x10000; p + 4 <= g_mem_used() && hits < 24; p += 4)
+            if ((uint32_t)LD32(p) == sv) { host_log("[peek] %08x found at %llx", sv, (unsigned long long)p); hits++; }
+    }
     uint64_t a = (uint64_t)host_query_hex("peek");
     if (!a) return;
     char w[257], n[257];
@@ -932,6 +939,10 @@ void rt_peek(void)
     n[i] = 0;
     host_log("[peek] %llx as UTF-16: %s", (unsigned long long)a, w);
     host_log("[peek] %llx as ANSI: %s", (unsigned long long)a, n);
+    /* and the first 32 dwords, for structures and stack frames */
+    char hx[32 * 9 + 1];
+    for (int k = 0; k < 32; k++) snprintf(hx + 9 * k, 10, "%08x ", (unsigned)LD32(a + 4ull * k));
+    host_log("[peek] %llx as dwords: %s", (unsigned long long)a, hx);
 }
 
 void rt_trap(CPU* c, uint64_t pc, const char* what)
