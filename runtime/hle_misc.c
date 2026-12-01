@@ -590,6 +590,12 @@ static int pad_read(uint32_t i, uint64_t out)
     return 1;
 }
 HLE(XInputGetState) { RET(pad_read((uint32_t)A1, A2) ? 0 : 1167); }
+/* the same pads for winmm and DirectInput joysticks: 0 when that pad is not connected */
+int pad_get(int i, uint16_t* buttons, uint8_t* triggers, int16_t* sticks)
+{
+    if (i < 0 || i >= 4) return 0;
+    return host_gamepad(i, buttons, triggers, sticks);
+}
 HLE(XInputGetStateEx) { hle_XInputGetState(c); }
 HLE(XInputSetState) { if ((uint32_t)A1 < 4 && A2) host_rumble((int)A1, LD16(A2), LD16(A2 + 2)); RET(0); }
 HLE(XInputGetCapabilities)

@@ -353,7 +353,7 @@ The tests are one Rust tool, `uewtest` (`rustlift/src/bin/uewtest/`, built with 
 program with MSVC, recompiles it, and compares the original exe with the native recompile and the web build:
 
 ```
-uewtest run                  # C, C++ STL, threads, files, DirectSound3D: original exe vs native recompile vs wasm
+uewtest run                  # C, C++ STL, threads, files, DirectSound3D, joysticks: original exe vs native recompile vs wasm
 uewtest run --threads real   # the same with guest threads on several cores
 uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest memory (addresses past 4 GB)
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
@@ -494,6 +494,13 @@ and the like), EAX property sets and capture are not implemented.
 frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a windowed device keeps the ramp without
 applying it; `?gamma=1` in the page address applies it to a windowed game too. `GetGammaRamp` returns the ramp set, or
 the identity before one is.
+
+Joysticks: UE2's WinDrv reads its joystick through winmm (`joyGetPosEx`) or DirectInput, and both now see the
+browser's gamepads (the same ones XInput reads). winmm joysticks 0-3 report the left stick as X/Y, the triggers as Z,
+the right stick as R/U, ten buttons and the d-pad as a POV. DirectInput lists a "Web Gamepad" game controller with
+`DIJOYSTATE`/`DIJOYSTATE2`, per-axis `DIPROP_RANGE`, `EnumObjects` and buffered events. Joystick 0 is always present,
+centred until a pad appears, because browsers reveal a pad only after it is touched, which is later than games look.
+A W-buffer request (`D3DZB_USEW`) gets an ordinary depth buffer.
 
 ## Unreal Engine 3 games
 
