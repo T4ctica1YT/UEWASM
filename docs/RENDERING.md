@@ -431,10 +431,16 @@ HLE method with a synthetic CPU frame. The differences that matter are translate
 - D3D8 surface/volume descriptors to the D3D9 layouts;
 - `SetRenderTarget(renderTarget, depthStencil)` to D3D9's separate render-target and depth-stencil calls;
 - D3D8 `SetIndices(indexBuffer, baseVertex)` and `DrawIndexedPrimitive` (which has no separate base-vertex
-  argument) to D3D9's indexed path;
-- declaration-only vertex shaders (`CreateVertexShader` with a NULL function) by converting the D3D8 declaration
-  tokens to a D3D9 vertex declaration. Real D3D8 shader bytecode is passed to the D3D9 shader translator; the
-  no-shader caps make the fixed-function path the normal one.
+  argument) to D3D9's indexed path (D3D9's own one-argument `SetIndices` leaves the base at 0);
+- vertex shaders: the D3D8 declaration tokens become a D3D9 vertex declaration, set together with the shader.
+  Declaration-only shaders (a NULL function) draw through fixed function. Real D3D8 bytecode has no `dcl`
+  instructions, since the declaration binds its input registers, so one `dcl` per declared register is inserted
+  before it goes to the D3D9 shader translator. Constants in the declaration (`D3DVSD_CONST`) load when the shader is
+  set. The no-shader caps still make the fixed-function path the normal one for UE2.
+
+A vertex shader with no pixel shader feeds the fixed-function texture stages, as D3D8 and D3D9 allow: the generated
+pixel shader reads the shader's texture coordinates and colours by semantic, and its fog value (`oFog`, a factor) when
+it writes one. Starting this logs `[d3d9] vertex shader with fixed-function texture stages: generated pixel shader`.
 
 D3D8's fixed-function calls (`SetTransform`, FVF/declarations, `SetMaterial`, `SetTextureStageState`, draws) reach
 the same generated shaders, so the diagnostics above apply. Starting a D3D8 game logs
@@ -447,7 +453,7 @@ tokens map onto D3D9 state blocks, palettes forward to the D3D9 palette store, a
 |---|---|---|
 | `[d3d9] fixed-function pipeline: generated vertex/pixel shaders …` | The game drew without shaders, so the fixed-function path is active | Expected for UE2 on its fixed-function path; include the surrounding draw log with UE2 bug reports |
 | `[d3d9] generated fixed-function … shader is invalid: …` | The generated shader failed the D3D9→WGSL translator | A generator bug; report the log line and the game's vertex declaration/texture stage state |
-| `[d3d9] draw skipped: fixed-function and shader stages cannot be mixed` | A draw bound only one of a vertex or pixel shader | UE2 normally binds neither; report the game and the draw |
+| `[d3d9] draw skipped: a pixel shader without a vertex shader is not supported here` | A draw bound a pixel shader with the fixed-function vertex stage | Rare in games of the era; report the game and the draw |
 | `[d3d9] point-list draw with a vertex or pixel shader skipped …` | A point list drawn with a game shader; WebGPU has no point-list topology | Fixed-function points (sprites or not) are expanded into quads on the CPU; shader points would need the shader run per point |
 | `[d3d9] CreateTexture: format N not supported` | A D3D9 format with no mapping in `FMTS[]` in `d3d9.c` | Add the format there (with a CPU conversion if WebGPU has no equivalent) |
 | `[d3d9] depth buffer WxH bound with a WxH render target: using a matching … depth surface` | D3D9 allows a larger depth buffer than the colour target; WebGPU doesn't | Expected: the pass draws with a same-format depth surface of the target's size, whose contents are its own |

@@ -366,6 +366,54 @@ static HRESULT draw_lit_point(Obj8* dev)
     return hr;
 }
 
+/* a programmable vertex shader (vs.1.1) over two streams: positions in stream 0, colours in stream 1, and a constant
+   the declaration loads. D3D8 bytecode has no dcl instructions (the declaration binds v0 and v5), so the colour only
+   comes out right when the declaration reaches the shader: red from the stream plus blue from c4, magenta at (80, 306) */
+typedef HRESULT (D8API *PFN_DRAW)(Obj8*, DWORD, UINT, UINT);
+static HRESULT draw_vs_program(Obj8* dev)
+{
+    float pos[18] = { -0.9f, -0.5f, 0.5f, -0.6f, -0.5f, 0.5f, -0.9f, -0.9f, 0.5f,
+                      -0.6f, -0.5f, 0.5f, -0.6f, -0.9f, 0.5f, -0.9f, -0.9f, 0.5f };
+    DWORD col[6] = { 0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000, 0xFFFF0000 };
+    Obj8* vb[2] = {};
+    HRESULT hr = ((PFN_CREATE_VB)dev->vtbl[23])(dev, sizeof pos, 0, 0, D3DPOOL_MANAGED, &vb[0]);
+    if (SUCCEEDED(hr)) hr = ((PFN_CREATE_VB)dev->vtbl[23])(dev, sizeof col, 0, 0, D3DPOOL_MANAGED, &vb[1]);
+    if (FAILED(hr)) { if (vb[0]) release(vb[0]); return hr; }
+    void* p = NULL;
+    if (SUCCEEDED(buf_lock(vb[0], sizeof pos, &p))) { memcpy(p, pos, sizeof pos); buf_unlock(vb[0]); }
+    if (SUCCEEDED(buf_lock(vb[1], sizeof col, &p))) { memcpy(p, col, sizeof col); buf_unlock(vb[1]); }
+    DWORD decl[] = {
+        D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+        D3DVSD_STREAM(1), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+        (4u << 29) | (1u << 25) | 4u, fbits(0.0f), fbits(0.0f), fbits(1.0f), fbits(0.0f),   /* D3DVSD_CONST(4, 1) */
+        D3DVSD_END(),
+    };
+    const DWORD code[] = {
+        0xFFFE0101,                                  /* vs.1.1 */
+        0x00000001, 0xC00F0000, 0x90E40000,          /* mov oPos, v0 */
+        0x00000002, 0xD00F0000, 0x90E40005, 0xA0E40004,  /* add oD0, v5, c4 */
+        0x0000FFFF,
+    };
+    DWORD h = 0;
+    hr = ((PFN_CREATE_VS)dev->vtbl[75])(dev, decl, code, &h, 0);
+    printf("vertex shader program %s\n", SUCCEEDED(hr) && h ? "ok" : "failed");
+    if (SUCCEEDED(hr) && h) {
+        set_vs(dev, h);
+        set_texture(dev, NULL);
+        set_tss(dev, D3DTSS_COLOROP, 3 /* SELECTARG2 */);
+        set_tss(dev, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        ((PFN_SET_STREAM)dev->vtbl[83])(dev, 0, vb[0], 12);
+        ((PFN_SET_STREAM)dev->vtbl[83])(dev, 1, vb[1], 4);
+        hr = ((PFN_DRAW)dev->vtbl[70])(dev, D3DPT_TRIANGLELIST, 0, 2);
+        ((PFN_SET_STREAM)dev->vtbl[83])(dev, 1, NULL, 0);
+        set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        delete_vs(dev, h);
+    }
+    release(vb[1]);
+    release(vb[0]);
+    return hr;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -531,7 +579,9 @@ int main()
     hr = draw_indexed(dev);
     HRESULT ph = draw_point(dev);
     HRESULT lh = draw_lit_point(dev);
+    HRESULT vh = draw_vs_program(dev);
     end_scene(dev);
+    printf("program draw %s\n", SUCCEEDED(vh) ? "ok" : "failed");
     printf("lit point %s\n", SUCCEEDED(lh) ? "ok" : "failed");
     gamma_check(dev);
     printf("draw %s\n", SUCCEEDED(hr) ? "ok" : "failed");

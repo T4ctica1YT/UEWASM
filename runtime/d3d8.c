@@ -24,6 +24,7 @@
 void d3d9_ensure(void);
 uint64_t d3d9_backbuffer_raw(void);
 uint64_t d3d9_autodepth_raw(void);
+void d3d9_set_ib_base(int32_t base);
 void hle_Direct3DCreate9(CPU* c);
 
 static ComKind K_D8D3D, K_D8Dev, K_D8Tex, K_D8Cube, K_D8Vol, K_D8Surf, K_D8VB, K_D8IB, K_D8SC;
@@ -38,7 +39,10 @@ static uint32_t G_ib_base, G_cur_vs, G_cur_ps;
 typedef struct {
     uint32_t handle, kind;          /* 0 = vertex declaration, 1 = vertex shader, 2 = pixel shader */
     uint64_t hidden;
+    uint64_t vdecl;                 /* a vertex shader's D3D9 declaration, made from its D3D8 one */
     uint32_t ndecl, decl[256];
+    uint32_t nconst, cstart[8], ccount[8];  /* constants the declaration loads (D3DVSD_CONST) */
+    float cdata[8][4 * 16];
 } Sh8;
 static Sh8 G_sh[64];
 static int G_nsh;
@@ -775,6 +779,7 @@ static void del_sh(uint32_t h)
     Sh8* s = find_sh(h);
     if (!s) return;
     if (s->hidden) d9_release(s->hidden);
+    if (s->vdecl) d9_release(s->vdecl);
     *s = G_sh[--G_nsh];
 }
 
@@ -795,10 +800,13 @@ static uint32_t usage_of(uint32_t reg, uint32_t* index)
     if (reg == 5) return 10;        /* COLOR0 */
     if (reg == 6) { *index = 1; return 10; }
     if (reg >= 7 && reg <= 14) { *index = reg - 7; return 5; } /* TEXCOORD0-7 */
-    return 5;                       /* POSITION2/other: keep it as a texcoord */
+    if (reg == 15) { *index = 1; return 0; }                    /* POSITION2 */
+    if (reg == 16) { *index = 1; return 3; }                    /* NORMAL2 */
+    *index = reg;                   /* other registers: a texcoord index of their own */
+    return 5;
 }
 
-static int parse_decl(uint64_t p, uint8_t* e, uint32_t* count, uint32_t* toks, uint32_t* ntoks)
+static int parse_decl(uint64_t p, uint8_t* e, uint32_t* count, uint32_t* toks, uint32_t* ntoks, uint8_t* regs, Sh8* cs)
 {
     uint32_t stream = 0, off[16];
     int n = 0, nt = 0;
@@ -815,6 +823,7 @@ static int parse_decl(uint64_t p, uint8_t* e, uint32_t* count, uint32_t* toks, u
             uint32_t dt = (t >> 16) & 0xF, reg = t & 0xF;
             if (dt > 6 || n >= 63) continue;
             uint32_t idx, use = usage_of(reg, &idx);
+            if (regs) regs[n] = (uint8_t)reg;
             uint8_t* q = e + 8 * n++;
             /* D3DVERTEXELEMENT9: WORD stream, WORD offset, BYTE type, BYTE method, BYTE usage, BYTE index */
             q[0] = (uint8_t)(stream & 0xFF); q[1] = (uint8_t)(stream >> 8);
@@ -823,7 +832,17 @@ static int parse_decl(uint64_t p, uint8_t* e, uint32_t* count, uint32_t* toks, u
             off[stream] += elem_size(dt);
             continue;
         }
-        if (ty == 4) { i += 4 * ((t >> 25) & 0xF); continue; } /* constant memory */
+        if (ty == 4) {              /* constant memory: count vec4s from the address, applied with the shader */
+            uint32_t cnt = (t >> 25) & 0xF;
+            if (cs && cs->nconst < 8 && cnt <= 16) {
+                int k = (int)cs->nconst++;
+                cs->cstart[k] = t & 0x7F;
+                cs->ccount[k] = cnt;
+                for (uint32_t j = 0; j < 4 * cnt; j++) { uint32_t b = LD32(p + 4ull * (i + 1 + j)); memcpy(&cs->cdata[k][j], &b, 4); }
+            }
+            i += 4 * cnt;
+            continue;
+        }
         if (ty == 5) { i += (t >> 24) & 0x1F; continue; }        /* extension */
     }
     e[8 * n] = 0xFF; e[8 * n + 1] = 0; e[8 * n + 2] = 0; e[8 * n + 3] = 0;
@@ -833,52 +852,86 @@ static int parse_decl(uint64_t p, uint8_t* e, uint32_t* count, uint32_t* toks, u
     return n > 0;
 }
 
+/* a D3D8 vertex shader as D3D9 bytecode: D3D8 binds input registers through the declaration, D3D9 through dcl
+   instructions, so one dcl per declared register goes in after the version token (same usage as the declaration) */
+static uint64_t vs8_code(uint64_t fn, const uint8_t* e, const uint8_t* regs, uint32_t n, uint32_t* bytes)
+{
+    uint32_t len = 1;
+    for (; len < 65536; len++) {
+        uint32_t t = LD32(fn + 4ull * len);
+        if (t == 0x0000FFFFu) { len++; break; }
+        if ((t & 0xFFFF) == 0xFFFE) len += (t >> 16) & 0x7FFF;       /* comment */
+    }
+    uint64_t out = g_alloc(4ull * (len + 3 * n));
+    if (!out) return 0;
+    ST32(out, LD32(fn));
+    uint32_t w = 1, seen = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (regs[i] > 15 || (seen & (1u << regs[i]))) continue;
+        seen |= 1u << regs[i];
+        ST32(out + 4ull * w++, 0x0000001Fu);                                     /* dcl */
+        ST32(out + 4ull * w++, 0x80000000u | e[8 * i + 6] | ((uint32_t)e[8 * i + 7] << 16));
+        ST32(out + 4ull * w++, 0x900F0000u | regs[i]);                           /* v<reg>.xyzw */
+    }
+    for (uint32_t i = 1; i < len; i++) ST32(out + 4ull * w++, LD32(fn + 4ull * i));
+    *bytes = 4 * w;
+    return out;
+}
+
+static uint64_t make_decl(CPU* c, const uint8_t* elems)
+{
+    uint64_t ep = g_alloc(64 * 8), o = g_alloc(4);
+    if (!ep || !o) { g_free(ep); g_free(o); return 0; }
+    memcpy(G2H(ep), elems, 64 * 8);
+    ST32(o, 0);
+    uint64_t a[2] = { ep, o };
+    uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 86, a, 2);
+    uint64_t h = hr == D3D_OK ? LD32(o) : 0;
+    g_free(ep);
+    g_free(o);
+    return h;
+}
+
 static void d8_dev_create_vs(CPU* c)
 {
     uint64_t out = A4;
     if (!out) { RET(D3DERR_INVALIDCALL); return; }
     (void)ARG(5);                   /* D3D8 Usage; the D3D9 object has no software flag */
-    uint64_t hidden = 0;
-    uint32_t kind = 1;
-    uint32_t toks[256];
-    uint32_t ntoks = 0;
+    if (!A2) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
+    static Sh8 tmp;
+    memset(&tmp, 0, sizeof tmp);
+    uint8_t elems[64 * 8], regs[64];
+    uint32_t n = 0;
+    memset(elems, 0, sizeof elems);
+    int have = parse_decl(A2, elems, &n, tmp.decl, &tmp.ndecl, regs, &tmp);
+    if (!have && !A3) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
+    uint64_t vdecl = have ? make_decl(c, elems) : 0;
+    if (have && !vdecl) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
+    uint64_t hidden = vdecl;
+    uint32_t kind = 0;
     if (A3) {
+        uint32_t bytes = 0;
+        uint64_t code = vs8_code(A3, elems, regs, n, &bytes);
         uint64_t o = g_alloc(4);
-        if (!o) { ST32(out, 0); RET(0x8007000Eu); return; }
+        if (!code || !o) { g_free(code); g_free(o); if (vdecl) d9_release(vdecl); ST32(out, 0); RET(0x8007000Eu); return; }
         ST32(o, 0);
-        uint64_t a[2] = { A3, o };
+        uint64_t a[2] = { code, o };
         uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 91, a, 2);
         hidden = LD32(o);
+        g_free(code);
         g_free(o);
-        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); return; }
-    } else {
-        if (!A2) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
-        uint8_t* elems = (uint8_t*)calloc(64, 8);
-        if (!elems) { ST32(out, 0); RET(0x8007000Eu); return; }
-        uint32_t n = 0;
-        if (!parse_decl(A2, elems, &n, toks, &ntoks)) { free(elems); ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
-        uint64_t ep = g_alloc(64 * 8);
-        if (!ep) { free(elems); ST32(out, 0); RET(0x8007000Eu); return; }
-        memcpy(G2H(ep), elems, 64 * 8);
-        free(elems);
-        uint64_t o = g_alloc(4);
-        if (!o) { g_free(ep); ST32(out, 0); RET(0x8007000Eu); return; }
-        ST32(o, 0);
-        uint64_t a[2] = { ep, o };
-        uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 86, a, 2);
-        hidden = LD32(o);
-        g_free(ep);
-        g_free(o);
-        if (hr != D3D_OK || !hidden) { ST32(out, 0); RET(hr); return; }
-        kind = 0;
+        if (hr != D3D_OK || !hidden) { if (vdecl) d9_release(vdecl); ST32(out, 0); RET(hr ? hr : D3DERR_INVALIDCALL); return; }
+        kind = 1;
     }
     uint32_t h = new_sh(kind, hidden);
-    if (!h) { ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
-    if (kind == 0) {
-        Sh8* s = find_sh(h);
-        s->ndecl = ntoks;
-        memcpy(s->decl, toks, sizeof(uint32_t) * ntoks);
-    }
+    if (!h) { if (kind == 1 && vdecl) d9_release(vdecl); ST32(out, 0); RET(D3DERR_INVALIDCALL); return; }
+    Sh8* s = find_sh(h);
+    uint32_t hd = s->handle;
+    *s = tmp;
+    s->handle = hd;
+    s->kind = kind;
+    s->hidden = hidden;
+    s->vdecl = kind == 1 ? vdecl : 0;
     ST32(out, h);
     RET(D3D_OK);
 }
@@ -896,13 +949,23 @@ static void d8_dev_set_vs(CPU* c)
     }
     Sh8* s = find_sh(h);
     if (!s || s->kind == 2) { RET(D3DERR_INVALIDCALL); return; }
-    if (s->kind == 0) {
-        uint64_t z[1] = { 0 };
-        d9_call(d8_hidden(THIS), 92, z, 1);      /* a declaration replaces a shader */
+    uint64_t z[1] = { 0 };
+    if (s->kind == 0) d9_call(d8_hidden(THIS), 92, z, 1);      /* a declaration alone: fixed function */
+    uint64_t d[1] = { s->kind == 0 ? s->hidden : s->vdecl };
+    if (d[0]) d9_call(d8_hidden(THIS), 87, d, 1);
+    /* constants the declaration carries load as the shader is set */
+    for (uint32_t k = 0; k < s->nconst; k++) {
+        uint64_t buf = g_alloc(16ull * s->ccount[k]);
+        if (!buf) continue;
+        memcpy(G2H(buf), s->cdata[k], 16ull * s->ccount[k]);
+        uint64_t ca[3] = { s->cstart[k], buf, s->ccount[k] };
+        d9_call(d8_hidden(THIS), 94, ca, 3);
+        g_free(buf);
     }
-    uint64_t a[1] = { s->hidden };
     G_cur_vs = h;
-    RET(d9_call(d8_hidden(THIS), s->kind == 0 ? 87 : 92, a, 1));
+    if (s->kind == 0) { RET(D3D_OK); return; }
+    uint64_t a[1] = { s->hidden };
+    RET(d9_call(d8_hidden(THIS), 92, a, 1));
 }
 static void d8_dev_get_vs(CPU* c) { if (A2) ST32(A2, G_cur_vs); RET(D3D_OK); }
 static void d8_dev_del_vs(CPU* c) { if ((uint32_t)A2 == G_cur_vs) G_cur_vs = 0; del_sh((uint32_t)A2); RET(D3D_OK); }
@@ -944,8 +1007,10 @@ static void d8_dev_get_stream(CPU* c)
 static void d8_dev_set_indices(CPU* c)
 {
     G_ib_base = (uint32_t)A3;
-    uint64_t a[2] = { d8_hidden(A2), A3 };
-    RET(d9_call(d8_hidden(THIS), 104, a, 2));
+    uint64_t a[1] = { A2 ? d8_hidden(A2) : 0 };
+    uint64_t hr = d9_call(d8_hidden(THIS), 104, a, 1);
+    if (hr == D3D_OK) d3d9_set_ib_base((int32_t)A3);   /* D3D8 keeps the base vertex index with the indices */
+    RET(hr);
 }
 static void d8_dev_get_indices(CPU* c)
 {
