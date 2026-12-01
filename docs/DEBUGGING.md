@@ -62,6 +62,10 @@ runtime traps and at each C++ exception `?sehdebug=1` logs:
 [peek] 10ac99e8 as UTF-16: Assertion failed: Bitmap.LoadFile(Filename) [File:..\..\Engine\Inc\UnEngineWin.h] [Line: 37]
 ```
 
+The peek also prints the first 32 dwords there, which shows a stack frame (the trap line gives `rsp`) or an object.
+`?scanval=<hex>` lists the guest addresses holding a dword when the runtime traps: scanning for a class's vtable
+finds its live objects (none means it was destroyed and its memory reused).
+
 `UEWASM_BROWSER_FLAGS` adds flags to the browser `uewasm-cli test` starts (space-separated), for example
 `--js-flags=--stack-size=30000` to see whether a `RangeError: Maximum call stack size exceeded` is deep recursion
 (it goes away) or endless recursion (it only takes longer). `?filetrace=1` also logs each file's first reads and any
