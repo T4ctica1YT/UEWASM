@@ -75,6 +75,8 @@ static void run(const char* name, WAVEFORMATEX* src, unsigned char* data, unsign
 
 int main(void)
 {
+    /* unbuffered: the 64-bit original otherwise loses its buffered output at exit (stderr still shows) */
+    setvbuf(stdout, NULL, _IONBF, 0);
     static unsigned char buf[1 << 18];
     /* MS ADPCM: ADPCMWAVEFORMAT with its seven coefficient pairs */
     for (int ch = 1; ch <= 2; ch++) {
