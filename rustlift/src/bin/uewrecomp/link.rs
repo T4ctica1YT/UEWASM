@@ -30,7 +30,8 @@ fn ordinal_name(dll: &str, n: u32) -> Option<&'static str> {
                           (111, "WSAGetLastError"), (112, "WSASetLastError"), (115, "WSAStartup"), (116, "WSACleanup"),
                           (151, "__WSAFDIsSet")],
         "dsound.dll" => &[(1, "DirectSoundCreate"), (2, "DirectSoundEnumerateA"), (3, "DirectSoundEnumerateW"),
-                          (6, "DirectSoundCaptureCreate"), (11, "DirectSoundCreate8"), (12, "DirectSoundCaptureCreate8")],
+                          (6, "DirectSoundCaptureCreate"), (7, "DirectSoundCaptureEnumerateA"), (8, "DirectSoundCaptureEnumerateW"),
+                          (11, "DirectSoundCreate8"), (12, "DirectSoundCaptureCreate8")],
         _ => return None,
     };
     t.iter().find(|e| e.0 == n).map(|e| e.1)
@@ -316,6 +317,24 @@ impl Linker {
             visit(self, i, &mut seen, &mut out);
         }
         out
+    }
+
+    /// modules the exe does not reach through imports: on Windows they are loaded (and their DllMain and static
+    /// constructors run) only when the game calls LoadLibrary, as UE2 does for its drivers and packages' DLLs
+    pub fn on_demand(&self) -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        let mut todo = vec![0usize];
+        while let Some(i) = todo.pop() {
+            if seen.insert(i) {
+                todo.extend(self.modules[i].deps.iter().map(|d| self.index[d]));
+            }
+        }
+        (0..self.modules.len()).filter(|i| !seen.contains(i)).collect()
+    }
+
+    /// a module's direct dependencies, as indices into `modules`
+    pub fn dep_indices(&self, i: usize) -> Vec<usize> {
+        self.modules[i].deps.iter().map(|d| self.index[d]).collect()
     }
 
     fn thunk(&mut self, name: &str, dll: &str) -> u64 {

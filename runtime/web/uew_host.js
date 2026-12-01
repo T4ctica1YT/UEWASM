@@ -140,6 +140,51 @@ addToLibrary({
     if (A.node) A.node.port.postMessage(b, [b.buffer]);
     else if (A.pending.length < 64) A.pending.push(b);
 },
+  // the microphone for DirectSound capture (?mic=1): getUserMedia into its own AudioContext at the rate the game
+  // captures at, an AudioWorklet posting mono chunks back, kept here until the runtime reads them (about a second)
+  js_mic_open__proxy: 'sync',
+  js_mic_open__deps: ['$UTF8ToString', '$stringToNewUTF8'],
+  js_mic_open__sig: 'ii',
+  js_mic_open: function (rate) {
+    if (Module.uewMic) return 1;
+    if (typeof AudioContext === "undefined" || !globalThis.AudioWorkletNode || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return 0;
+    const M = Module.uewMic = { q: [], off: 0, frames: 0, rate };
+    navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then(stream => {
+        const ctx = M.ctx = new AudioContext({ sampleRate: rate });
+        const code = `class C extends AudioWorkletProcessor {
+            process(inp) { const c = inp[0] && inp[0][0]; if (c && c.length) this.port.postMessage(c.slice(0)); return true; } }
+            registerProcessor("uew-in", C);`;
+        const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+        return ctx.audioWorklet.addModule(url).then(() => {
+            const node = new AudioWorkletNode(ctx, "uew-in", { numberOfInputs: 1, numberOfOutputs: 0 });
+            node.port.onmessage = (e) => {
+                M.q.push(e.data); M.frames += e.data.length;
+                while (M.frames - M.off > rate) { M.frames -= M.q[0].length; M.q.shift(); M.off = 0; }
+            };
+            ctx.createMediaStreamSource(stream).connect(node);
+            const resume = () => { if (ctx.state !== "running") ctx.resume(); };
+            resume();
+            for (const ev of ["keydown", "mousedown", "touchstart", "pointerdown"]) window.addEventListener(ev, resume, { capture: true });
+            console.log("[dsound] microphone open at " + rate + " Hz");
+        });
+    }).catch(err => console.log("[dsound] microphone unavailable: " + err));
+    return 1;
+},
+  js_mic_read__proxy: 'sync',
+  js_mic_read__deps: ['$UTF8ToString', '$stringToNewUTF8'],
+  js_mic_read__sig: 'ipi',
+  js_mic_read: function (out, max) {
+    const M = Module.uewMic;
+    if (!M) return 0;
+    let n = 0;
+    while (n < max && M.q.length) {
+        const b = M.q[0], k = Math.min(max - n, b.length - M.off);
+        HEAPF32.set(b.subarray(M.off, M.off + k), out / 4 + n);
+        n += k; M.off += k;
+        if (M.off >= b.length) { M.frames -= b.length; M.q.shift(); M.off = 0; }
+    }
+    return n;
+},
   host_rumble__proxy: 'sync',
   host_rumble__deps: ['$UTF8ToString', '$stringToNewUTF8'],
   host_rumble__sig: 'viii',

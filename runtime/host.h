@@ -46,6 +46,14 @@ extern const size_t rt_thunk_count;
 extern const ModuleInfo rt_modules[];
 extern const size_t rt_module_count;
 extern const uint64_t rt_tls_callbacks[];
+/* modules loaded on demand (nothing the exe imports reaches them; they start at their first LoadLibrary), and each
+   module's dependencies as rt_modules indices, -1 after each module's list */
+extern const unsigned char rt_module_lazy[];
+extern const int rt_module_deps[];
+/* runs a module's TLS callbacks and DllMain once, its dependencies first; 0 for an address no module starts at */
+int rt_module_start(CPU* c, uint64_t base);
+/* the module has started (or starts with the process) */
+int rt_module_started(uint64_t base);
 extern const uint64_t IMAGE_LO, IMAGE_HI, GUEST_MEM_MB;
 extern uint64_t g_exe_base;
 
@@ -99,6 +107,10 @@ void host_rumble(int index, int lo, int hi);
 int host_audio_open(int rate);
 int host_audio_queued(void);
 void host_audio_write(const float* frames, int count);
+/* the microphone (DirectSound capture), only with ?mic=1: open at a sample rate (1 asked for, 0 unavailable), then
+   read up to max mono frames that have arrived (the page asks the browser for the microphone the first time) */
+int host_mic_open(int rate);
+int host_mic_read(float* out, int max);
 void host_show_cursor(int show);
 void host_lock_pointer(int lock);
 

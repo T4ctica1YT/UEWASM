@@ -1,7 +1,8 @@
 // Direct3D 8 smoke test (built 32-bit, like UT2004's D3DDrv): device creation, caps and creation parameters, a managed
 // texture filled through LockRect, a vertex and index buffer, a declaration-only vertex shader, and an indexed triangle.
 // It also checks what UE2 renderers lean on: state blocks (created, recorded, applied, captured), ZBIAS, texture
-// palettes, MultiplyTransform's order, and a fixed-function point list drawn from XYZRHW vertices (no sprites).
+// palettes, MultiplyTransform's order, a fixed-function point list drawn from XYZRHW vertices (no sprites), and
+// ProcessVertices transforming the triangle into screen space.
 // D3D8 has no SDK header on current Windows SDKs, so the few vtables used here are declared directly; the 32-bit
 // stdcall calls and vtable indices are the ones this test is meant to check.
 #include <windows.h>
@@ -129,6 +130,7 @@ typedef HRESULT (D8API *PFN_PALETTE)(Obj8*, UINT, PALETTEENTRY*);
 typedef HRESULT (D8API *PFN_PALETTE_NUM)(Obj8*, UINT);
 typedef HRESULT (D8API *PFN_GET_PALETTE_NUM)(Obj8*, UINT*);
 typedef HRESULT (D8API *PFN_DRAW_UP)(Obj8*, DWORD, UINT, const void*, UINT);
+typedef HRESULT (D8API *PFN_PROCESS)(Obj8*, UINT, UINT, UINT, Obj8*, DWORD);
 typedef HRESULT (D8API *PFN_PRESENT)(Obj8*, const RECT*, const RECT*, HWND, const void*);
 typedef ULONG (D8API *PFN_RELEASE)(Obj8*);
 typedef Obj8* (D8API *PFN_CREATE8)(UINT);
@@ -196,6 +198,7 @@ static HRESULT set_palette_num(Obj8* dev, UINT n) { return ((PFN_PALETTE_NUM)dev
 static HRESULT get_palette_num(Obj8* dev, UINT* n) { return ((PFN_GET_PALETTE_NUM)dev->vtbl[69])(dev, n); }
 static HRESULT draw_up(Obj8* dev, DWORD type, UINT n, const void* p, UINT stride) { return ((PFN_DRAW_UP)dev->vtbl[72])(dev, type, n, p, stride); }
 static DWORD fbits(float f) { DWORD u; memcpy(&u, &f, 4); return u; }
+static HRESULT process_vertices(Obj8* dev, UINT n, Obj8* dst) { return ((PFN_PROCESS)dev->vtbl[74])(dev, 0, 0, n, dst, 0); }
 
 #define D3DRS_ZBIAS 47
 #define D3DRS_FOGENABLE 28
@@ -272,8 +275,61 @@ static void state_checks(Obj8* dev)
     printf("multiply transform m00 %.1f m30 %.1f\n", got.m[0][0], got.m[3][0]);
 }
 
+/* IDirect3DSurface8 has no resource methods: GetDesc and LockRect are slots 8 and 9 (UE2's D3DDrv clears its render
+   target through them) */
+typedef struct { DWORD Format, Type, Usage, Pool; UINT Size; DWORD MultiSampleType; UINT Width, Height; } SurfDesc8;
+typedef HRESULT (D8API *PFN_GET_DESC8)(Obj8*, SurfDesc8*);
+static void surface_check(Obj8* dev)
+{
+    Obj8* rt = NULL;
+    HRESULT hr = ((PFN_SB_TOKEN_OUT)dev->vtbl[32])(dev, (DWORD*)&rt);
+    if (FAILED(hr) || !rt) { printf("render target failed %08lx\n", (unsigned long)hr); return; }
+    SurfDesc8 d = {};
+    hr = ((PFN_GET_DESC8)rt->vtbl[8])(rt, &d);
+    printf("render target desc %s: %ux%u format %lu usage %lu\n", SUCCEEDED(hr) ? "ok" : "failed", d.Width, d.Height, (unsigned long)d.Format, (unsigned long)d.Usage);
+    typedef HRESULT (D8API *PFN_SURF_LOCK)(Obj8*, LockedRect8*, const RECT*, DWORD);
+    LockedRect8 lr = {};
+    hr = ((PFN_SURF_LOCK)rt->vtbl[9])(rt, &lr, NULL, 0x10 /* READONLY */);
+    printf("render target lock %s\n", SUCCEEDED(hr) && lr.pBits && lr.Pitch >= 640 * 4 ? "ok" : "failed");
+    if (SUCCEEDED(hr)) ((PFN_RELEASE)rt->vtbl[10])(rt);   /* UnlockRect(): this only */
+    release(rt);
+}
+
 /* a 40-pixel yellow point at (560, 60), drawn from an XYZRHW vertex without point sprites */
 struct PointVertex8 { float x, y, z, rhw; DWORD color; };
+
+/* the triangle's three vertices through ProcessVertices into an XYZRHW | DIFFUSE buffer (identity matrices, a
+   640x360 viewport, lighting off: v0 lands at 320, 36). Current Windows' d3d8.dll refuses ProcessVertices with
+   D3DERR_INVALIDCALL whatever the buffers, so there is no reference output: the line goes to stderr, outside the
+   comparison, for the native and web runs to show */
+static void process_check(Obj8* dev, const Vertex8* verts)
+{
+    /* a readable source: software vertex processing cannot read the WRITEONLY buffer the triangle was drawn from */
+    Obj8* vb = NULL;
+    if (FAILED(((PFN_CREATE_VB)dev->vtbl[23])(dev, 3 * sizeof(Vertex8), 0x10 /* SOFTWAREPROCESSING */, 0, D3DPOOL_MANAGED, &vb)) || !vb) {
+        fprintf(stderr, "process source failed\n");
+        return;
+    }
+    void* sp = NULL;
+    if (SUCCEEDED(buf_lock(vb, 3 * sizeof(Vertex8), &sp))) { memcpy(sp, verts, 3 * sizeof(Vertex8)); buf_unlock(vb); }
+    Obj8* dst = NULL;
+    HRESULT hr = ((PFN_CREATE_VB)dev->vtbl[23])(dev, 3 * sizeof(PointVertex8), 0x10 /* SOFTWAREPROCESSING */, 0x4 | 0x40, 2 /* SYSTEMMEM */, &dst);
+    if (FAILED(hr) || !dst) { fprintf(stderr, "process buffer failed %08lx\n", (unsigned long)hr); release(vb); return; }
+    set_vs(dev, 0x2 | 0x40 | 0x100);     /* D3D8 processes FVF sources only: XYZ | DIFFUSE | TEX1, as Vertex8 lays them out */
+    set_stream(dev, vb);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+    hr = process_vertices(dev, 3, dst);
+    PointVertex8* p = NULL;
+    if (SUCCEEDED(hr) && SUCCEEDED(buf_lock(dst, 3 * sizeof(PointVertex8), (void**)&p)) && p) {
+        fprintf(stderr, "process ok v0 %.1f %.1f %.2f %.2f %08lx v1 %.1f %.1f %08lx\n", p[0].x, p[0].y, p[0].z, p[0].rhw, (unsigned long)p[0].color,
+               p[1].x, p[1].y, (unsigned long)p[1].color);
+        buf_unlock(dst);
+    } else {
+        fprintf(stderr, "process failed %08lx\n", (unsigned long)hr);
+    }
+    release(dst);
+    release(vb);
+}
 static HRESULT draw_point(Obj8* dev)
 {
     PointVertex8 p = { 560.0f, 60.0f, 0.5f, 1.0f, 0xFFFFFF00 };
@@ -283,6 +339,47 @@ static HRESULT draw_point(Obj8* dev)
     set_rs(dev, D3DRS_POINTSPRITEENABLE, 0);
     set_rs(dev, D3DRS_POINTSIZE, fbits(40.0f));
     return draw_up(dev, D3DPT_POINTLIST, 1, &p, sizeof p);
+}
+
+/* a lit point: a 40-pixel point at (80, 60) from an XYZ | NORMAL vertex (identity matrices), a red material and one
+   white directional light shining straight at its normal, so it comes out red */
+struct LitVertex8 { float x, y, z, nx, ny, nz; };
+typedef HRESULT (D8API *PFN_SET_PTR)(Obj8*, const void*);
+typedef HRESULT (D8API *PFN_SET_LIGHT)(Obj8*, DWORD, const void*);
+typedef HRESULT (D8API *PFN_LIGHT_ENABLE)(Obj8*, DWORD, BOOL);
+static HRESULT draw_lit_point(Obj8* dev)
+{
+    float mat[17] = { 1, 0, 0, 1 };                  /* diffuse red; ambient, specular, emissive zero */
+    ((PFN_SET_PTR)dev->vtbl[42])(dev, mat);
+    DWORD light[26] = { 3 /* DIRECTIONAL */ };
+    float* lf = (float*)light;
+    lf[1] = lf[2] = lf[3] = lf[4] = 1.0f;            /* diffuse white */
+    lf[18] = 1.0f;                                   /* direction +z */
+    lf[19] = 1000.0f;                                /* range */
+    ((PFN_SET_LIGHT)dev->vtbl[44])(dev, 0, light);
+    ((PFN_LIGHT_ENABLE)dev->vtbl[46])(dev, 0, TRUE);
+    set_rs(dev, D3DRS_LIGHTING, 1);
+    set_vs(dev, 0x2 | 0x10);                         /* XYZ | NORMAL */
+    LitVertex8 v = { -0.75f, 2.0f / 3.0f, 0.5f, 0.0f, 0.0f, -1.0f };
+    HRESULT hr = draw_up(dev, D3DPT_POINTLIST, 1, &v, sizeof v);
+    set_rs(dev, D3DRS_LIGHTING, 0);
+    return hr;
+}
+
+/* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
+   so the frame (and the pixels the harness checks) must come out unchanged */
+typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
+typedef HRESULT (D8API *PFN_GET_GAMMA)(Obj8*, WORD*);
+static void gamma_check(Obj8* dev)
+{
+    static WORD ramp[3 * 256];
+    ((PFN_GET_GAMMA)dev->vtbl[19])(dev, ramp);
+    /* current Windows reports 0, 1, ... 255 (8-bit values); a 16-bit identity is i * 257. Either rises steadily */
+    int rising = ramp[0] == 0;
+    for (int i = 1; i < 256; i++) if (ramp[i] <= ramp[i - 1]) rising = 0;
+    printf("gamma identity %s\n", rising ? "yes" : "no");
+    for (int i = 0; i < 3 * 256; i++) ramp[i] = (WORD)((i % 256) * 64);   /* a quarter as bright */
+    ((PFN_SET_GAMMA)dev->vtbl[18])(dev, 0, ramp);
 }
 
 static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
@@ -426,15 +523,20 @@ int main()
     Viewport8 vp = { 0, 0, 640, 360, 0.0f, 1.0f };
     set_viewport(dev, &vp);
     state_checks(dev);
+    surface_check(dev);
     set_transform(dev, D3DTS_WORLD, &ident);
 
     hr = begin_scene(dev);
     clear(dev);
     hr = draw_indexed(dev);
     HRESULT ph = draw_point(dev);
+    HRESULT lh = draw_lit_point(dev);
     end_scene(dev);
+    printf("lit point %s\n", SUCCEEDED(lh) ? "ok" : "failed");
+    gamma_check(dev);
     printf("draw %s\n", SUCCEEDED(hr) ? "ok" : "failed");
     printf("point %s\n", SUCCEEDED(ph) ? "ok" : "failed");
+    process_check(dev, verts);
     hr = present(dev);
     printf("present %s\n", SUCCEEDED(hr) ? "ok" : "failed");
 

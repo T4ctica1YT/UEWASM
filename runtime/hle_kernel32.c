@@ -342,7 +342,9 @@ static uint64_t module_handle(const char* name)
 static int skipped_dll(const char* lower)
 {
     static const char* pat[] = { "nvngx", "sl.", "libxess", "libxell", "amd_fidelityfx", "ffx_", "directml", "crashpad",
-                                 "msquic", "nvlowlatency", "gfsdk_aftermath", "winpixeventruntime", "openimagedenoise", "gfnruntimesdk", 0 };
+                                 "msquic", "nvlowlatency", "gfsdk_aftermath", "winpixeventruntime", "openimagedenoise", "gfnruntimesdk",
+                                 /* the rich edit control's DLLs: loading them registers its window classes, which GetClassInfo knows */
+                                 "riched32.", "riched20.", "msftedit.", 0 };
     for (int i = 0; pat[i]; i++) if (!strncmp(lower, pat[i], strlen(pat[i])) || (strstr(lower, pat[i]) && pat[i][strlen(pat[i]) - 1] != '.')) return 1;
     return 0;
 }
@@ -366,8 +368,10 @@ static uint64_t load_skipped(const char* name)
     return SKIP_MOD_BASE + 0x10000ull * (uint64_t)nskipped++;
 }
 
-HLE(GetModuleHandleA) { RET(module_handle(A1 ? GSTR(A1) : NULL)); }
-HLE(GetModuleHandleW) { char n[520]; if (A1) wstr_to_utf8(A1, n, sizeof n); RET(module_handle(A1 ? n : NULL)); }
+/* a module loaded on demand is not there for GetModuleHandle until LoadLibrary started it, as on Windows */
+static uint64_t loaded_handle(const char* name) { uint64_t h = module_handle(name); return h && !rt_module_started(h) ? 0 : h; }
+HLE(GetModuleHandleA) { RET(loaded_handle(A1 ? GSTR(A1) : NULL)); }
+HLE(GetModuleHandleW) { char n[520]; if (A1) wstr_to_utf8(A1, n, sizeof n); RET(loaded_handle(A1 ? n : NULL)); }
 HLE(GetModuleHandleExW) { char n[520]; uint64_t h; if (A1 & 4) { const ModuleInfo* m = rt_module_at(A2); h = m ? m->base : 0; } else { if (A2) wstr_to_utf8(A2, n, sizeof n); h = module_handle(A2 ? n : NULL); } if (A3) STP(A3, h); RET(h != 0); }
 HLE(GetModuleHandleExA) { uint64_t h; if (A1 & 4) { const ModuleInfo* m = rt_module_at(A2); h = m ? m->base : 0; } else h = module_handle(A2 ? GSTR(A2) : NULL); if (A3) STP(A3, h); RET(h != 0); }
 /* every module asked for, once: what a game tries to load says which features it turns on */
@@ -381,8 +385,9 @@ static void note_load(const char* n, uint64_t h)
     if (nseen < 256) seen[nseen++] = k;
     host_log(h ? "[load] LoadLibrary(%s)" : "[load] LoadLibrary(%s) failed", n);
 }
-HLE(LoadLibraryA) { uint64_t h = module_handle(GSTR(A1)); if (!h) h = load_skipped(GSTR(A1)); note_load(GSTR(A1), h); RET(h); }
-HLE(LoadLibraryW) { char n[520]; wstr_to_utf8(A1, n, sizeof n); uint64_t h = module_handle(n); if (!h) h = load_skipped(n); note_load(n, h); RET(h); }
+/* a recompiled module loaded on demand starts (TLS callbacks, DllMain) at its first LoadLibrary, as on Windows */
+HLE(LoadLibraryA) { uint64_t h = module_handle(GSTR(A1)); if (!h) h = load_skipped(GSTR(A1)); else rt_module_start(c, h); note_load(GSTR(A1), h); RET(h); }
+HLE(LoadLibraryW) { char n[520]; wstr_to_utf8(A1, n, sizeof n); uint64_t h = module_handle(n); if (!h) h = load_skipped(n); else rt_module_start(c, h); note_load(n, h); RET(h); }
 HLE(LoadLibraryExA) { hle_LoadLibraryA(c); }
 HLE(LoadLibraryExW) { hle_LoadLibraryW(c); }
 HLE(FreeLibrary) { RET(1); }

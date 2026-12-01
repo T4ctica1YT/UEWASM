@@ -676,21 +676,300 @@ HLE(GdipCreateFromHDC) { if (A2) ST64(A2, 0); RET(6); }
 HLE(GdipDeleteGraphics) { RET(0); }
 HLE(GdipDrawImageRectI) { RET(6); }
 
-/* ---- audio compression manager: no codecs (games decode their own audio) ---- */
-HLE(acmFormatSuggest) { RET(512); }   /* ACMERR_NOTPOSSIBLE */
-HLE(acmStreamOpen) { if (A1) ST64(A1, 0); RET(512); }
-HLE(acmStreamSize) { RET(512); }
-HLE(acmStreamPrepareHeader) { RET(512); }
-HLE(acmStreamUnprepareHeader) { RET(512); }
-HLE(acmStreamConvert) { RET(512); }
-HLE(acmStreamClose) { RET(0); }
+/* ---- audio compression manager: the decoders Windows ships for game audio (MS ADPCM, IMA ADPCM) to 16-bit PCM, and
+   PCM to PCM (8/16-bit, mono/stereo, and sample rate by linear interpolation). Encoding to ADPCM is not offered: games
+   convert their own sounds to PCM, not the other way. ---- */
+enum { ACMERR_NOTPOSSIBLE = 512, MMSYSERR_INVALHANDLE = 5, MMSYSERR_INVALPARAM = 11 };
+typedef struct {
+    int used;
+    uint16_t stag, sch, sbits, salign, spb;     /* source: format tag, channels, bits, block align, samples per block */
+    uint32_t srate;
+    int16_t coef[32][2];                        /* MS ADPCM predictor coefficients */
+    int ncoef;
+    uint16_t dch, dbits, dalign;
+    uint32_t drate;
+} AcmStream;
+static AcmStream acm_s[64];
+
+static const int16_t MSADPCM_COEF[7][2] = { { 256, 0 }, { 512, -256 }, { 0, 0 }, { 192, 64 }, { 240, 0 }, { 460, -208 }, { 392, -232 } };
+static const int16_t MSADPCM_ADAPT[16] = { 230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230 };
+static const int16_t IMA_STEP[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411,
+    1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767 };
+static const int8_t IMA_INDEX[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+static int16_t clamp16(int v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
+
+/* WAVEFORMATEX at w: tag, channels, rate, avg bytes, block align, bits, then cbSize and the format's extra bytes */
+static int acm_read_src(AcmStream* s, uint64_t w)
+{
+    s->stag = (uint16_t)LD16(w); s->sch = (uint16_t)LD16(w + 2); s->srate = (uint32_t)LD32(w + 4);
+    s->salign = (uint16_t)LD16(w + 12); s->sbits = (uint16_t)LD16(w + 14);
+    if (!s->sch || s->sch > 2 || !s->srate) return 0;
+    if (s->stag == 1) return s->sbits == 8 || s->sbits == 16;
+    if (s->stag == 2) {
+        /* MS ADPCM: cbSize, wSamplesPerBlock, wNumCoef, then the coefficient pairs */
+        uint16_t extra = (uint16_t)LD16(w + 16);
+        s->spb = extra >= 2 ? (uint16_t)LD16(w + 18) : 0;
+        s->ncoef = extra >= 4 ? (int)LD16(w + 20) : 0;
+        if (s->ncoef < 7 || s->ncoef > 32 || extra < 4 + 4 * s->ncoef) {
+            s->ncoef = 7;
+            memcpy(s->coef, MSADPCM_COEF, sizeof MSADPCM_COEF);
+        } else {
+            for (int i = 0; i < s->ncoef; i++) { s->coef[i][0] = (int16_t)LD16(w + 22 + 4ull * i); s->coef[i][1] = (int16_t)LD16(w + 24 + 4ull * i); }
+        }
+        if (!s->spb) s->spb = (uint16_t)((s->salign - 7 * s->sch) * 8 / (4 * s->sch) + 2);
+        return s->salign > 7u * s->sch && s->sbits == 4;
+    }
+    if (s->stag == 0x11) {
+        /* IMA ADPCM: cbSize, wSamplesPerBlock */
+        s->spb = (uint16_t)LD16(w + 18);
+        if (!s->spb) s->spb = (uint16_t)((s->salign - 4 * s->sch) * 8 / (4 * s->sch) + 1);
+        return s->salign > 4u * s->sch && s->sbits == 4;
+    }
+    return 0;
+}
+static int acm_read_dst(AcmStream* s, uint64_t w)
+{
+    if (LD16(w) != 1) return 0;
+    s->dch = (uint16_t)LD16(w + 2); s->drate = (uint32_t)LD32(w + 4); s->dbits = (uint16_t)LD16(w + 14);
+    s->dalign = (uint16_t)(s->dch * s->dbits / 8);
+    if (!s->dch || s->dch > 2 || (s->dbits != 8 && s->dbits != 16) || !s->drate) return 0;
+    /* the ADPCM decoders keep channels and rate and give 16-bit samples, as Windows' do */
+    if (s->stag != 1 && (s->dch != s->sch || s->drate != s->srate || s->dbits != 16)) return 0;
+    return 1;
+}
+
+/* one MS ADPCM block to interleaved 16-bit samples; returns the frames written */
+static uint32_t msadpcm_block(const AcmStream* s, const uint8_t* in, uint32_t n, int16_t* out)
+{
+    int ch = s->sch, pred[2], delta[2], s1[2], s2[2];
+    if (n < 7u * ch) return 0;
+    const uint8_t* p = in;
+    for (int c = 0; c < ch; c++) pred[c] = *p++ < s->ncoef ? in[c] : 0;
+    for (int c = 0; c < ch; c++) { delta[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    for (int c = 0; c < ch; c++) { s1[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    for (int c = 0; c < ch; c++) { s2[c] = (int16_t)(p[0] | p[1] << 8); p += 2; }
+    uint32_t frames = s->spb, f = 0;
+    for (int c = 0; c < ch; c++) out[c] = (int16_t)s2[c];
+    for (int c = 0; c < ch; c++) out[ch + c] = (int16_t)s1[c];
+    f = 2;
+    uint32_t nib = 0, avail = (uint32_t)(in + n - p) * 2;
+    while (f < frames && nib + (uint32_t)ch <= avail) {
+        for (int c = 0; c < ch; c++, nib++) {
+            int code = (p[nib >> 1] >> ((nib & 1) ? 0 : 4)) & 15;
+            int sc = code & 8 ? code - 16 : code;
+            int pr = (s1[c] * s->coef[pred[c]][0] + s2[c] * s->coef[pred[c]][1]) >> 8;   /* an arithmetic shift, as Windows' decoder rounds */
+            int v = clamp16(pr + sc * delta[c]);
+            s2[c] = s1[c]; s1[c] = v;
+            delta[c] = delta[c] * MSADPCM_ADAPT[code] / 256;
+            if (delta[c] < 16) delta[c] = 16;
+            out[f * ch + c] = (int16_t)v;
+        }
+        f++;
+    }
+    return f;
+}
+/* one IMA ADPCM block: a header per channel, then 4-byte groups of eight samples per channel, low nibble first */
+static uint32_t imaadpcm_block(const AcmStream* s, const uint8_t* in, uint32_t n, int16_t* out)
+{
+    int ch = s->sch, smp[2], idx[2];
+    if (n < 4u * ch) return 0;
+    for (int c = 0; c < ch; c++) {
+        smp[c] = (int16_t)(in[4 * c] | in[4 * c + 1] << 8);
+        idx[c] = in[4 * c + 2] > 88 ? 88 : in[4 * c + 2];
+        out[c] = (int16_t)smp[c];
+    }
+    const uint8_t* p = in + 4 * ch;
+    uint32_t frames = s->spb, f = 1, groups = (uint32_t)(in + n - p) / (4u * ch);
+    for (uint32_t g = 0; g < groups && f < frames; g++) {
+        for (int c = 0; c < ch; c++) {
+            const uint8_t* q = p + (g * (uint32_t)ch + (uint32_t)c) * 4;
+            for (int k = 0; k < 8 && f + (uint32_t)k < frames; k++) {
+                int code = (q[k >> 1] >> ((k & 1) ? 4 : 0)) & 15, step = IMA_STEP[idx[c]];
+                int d = step >> 3;
+                if (code & 1) d += step >> 2;
+                if (code & 2) d += step >> 1;
+                if (code & 4) d += step;
+                smp[c] = clamp16(code & 8 ? smp[c] - d : smp[c] + d);
+                idx[c] += IMA_INDEX[code];
+                if (idx[c] < 0) idx[c] = 0;
+                if (idx[c] > 88) idx[c] = 88;
+                out[(f + (uint32_t)k) * (uint32_t)ch + (uint32_t)c] = (int16_t)smp[c];
+            }
+        }
+        f += 8;
+        if (f > frames) f = frames;
+    }
+    return f;
+}
+
+static AcmStream* acm_get(uint64_t h) { return h >= 1 && h <= 64 && acm_s[h - 1].used ? &acm_s[h - 1] : NULL; }
+/* destination bytes for n source bytes (and back), rounded the way the conversion produces them */
+static uint32_t acm_dst_bytes(const AcmStream* s, uint32_t n)
+{
+    if (s->stag != 1) return n / s->salign * s->spb * s->dalign;
+    uint64_t frames = n / (s->sch * s->sbits / 8);
+    return (uint32_t)((frames * s->drate + s->srate - 1) / s->srate * s->dalign);
+}
+static uint32_t acm_src_bytes(const AcmStream* s, uint32_t n)
+{
+    if (s->stag != 1) return (n / s->dalign + s->spb - 1) / s->spb * s->salign;
+    uint64_t frames = n / s->dalign;
+    return (uint32_t)(frames * s->srate / s->drate * (s->sch * s->sbits / 8));
+}
+
+HLE(acmStreamOpen)
+{
+    uint64_t out = A1, src = A3, dst = A4;
+    uint32_t flags = (uint32_t)ARG(8);
+    if (out) STP(out, 0);
+    if (!src || !dst) { RET(MMSYSERR_INVALPARAM); return; }
+    AcmStream t;
+    memset(&t, 0, sizeof t);
+    if (!acm_read_src(&t, src) || !acm_read_dst(&t, dst)) { RET(ACMERR_NOTPOSSIBLE); return; }
+    if (flags & 1) { RET(0); return; }               /* ACM_STREAMOPENF_QUERY */
+    for (int i = 0; i < 64; i++)
+        if (!acm_s[i].used) { acm_s[i] = t; acm_s[i].used = 1; if (out) STP(out, (uint64_t)i + 1); RET(0); return; }
+    RET(7);                                           /* MMSYSERR_NOMEM */
+}
+HLE(acmStreamClose) { AcmStream* s = acm_get(A1); if (s) s->used = 0; RET(s ? 0 : MMSYSERR_INVALHANDLE); }
+HLE(acmStreamSize)
+{
+    AcmStream* s = acm_get(A1);
+    if (!s || !A3) { RET(s ? MMSYSERR_INVALPARAM : MMSYSERR_INVALHANDLE); return; }
+    uint32_t n = (uint32_t)A2, r = ((uint32_t)A4 & 0xF) == 1 ? acm_src_bytes(s, n) : acm_dst_bytes(s, n);   /* ACM_STREAMSIZEF_DESTINATION */
+    ST32(A3, r);
+    RET(r ? 0 : ACMERR_NOTPOSSIBLE);
+}
+/* ACMSTREAMHEADER: cbStruct, fdwStatus, dwUser, pbSrc, cbSrcLength, cbSrcLengthUsed, dwSrcUser, pbDst, cbDstLength,
+   cbDstLengthUsed, dwDstUser (the user fields and buffers pointer-sized) */
+#define ASH_SRC(h) ((h) + (RT_G32 ? 12 : 16))
+#define ASH_SRCLEN(h) ((h) + (RT_G32 ? 16 : 24))
+#define ASH_SRCUSED(h) ((h) + (RT_G32 ? 20 : 28))
+#define ASH_DST(h) ((h) + (RT_G32 ? 28 : 40))
+#define ASH_DSTLEN(h) ((h) + (RT_G32 ? 32 : 48))
+#define ASH_DSTUSED(h) ((h) + (RT_G32 ? 36 : 52))
+HLE(acmStreamPrepareHeader) { if (!acm_get(A1) || !A2) { RET(MMSYSERR_INVALHANDLE); return; } ST32(A2 + 4, (uint32_t)LD32(A2 + 4) | 0x20000); RET(0); }
+HLE(acmStreamUnprepareHeader) { if (!acm_get(A1) || !A2) { RET(MMSYSERR_INVALHANDLE); return; } ST32(A2 + 4, (uint32_t)LD32(A2 + 4) & ~0x20000u); RET(0); }
+HLE(acmStreamConvert)
+{
+    AcmStream* s = acm_get(A1);
+    uint64_t h = A2;
+    if (!s || !h) { RET(MMSYSERR_INVALHANDLE); return; }
+    if (!(LD32(h + 4) & 0x20000)) { RET(0x201); return; }   /* ACMERR_UNPREPARED */
+    const uint8_t* in = (const uint8_t*)G2H(LDP(ASH_SRC(h)));
+    uint8_t* out = (uint8_t*)G2H(LDP(ASH_DST(h)));
+    uint32_t inlen = (uint32_t)LD32(ASH_SRCLEN(h)), outlen = (uint32_t)LD32(ASH_DSTLEN(h)), iu = 0, ou = 0;
+    if (s->stag != 1) {
+        int16_t* blk = malloc((size_t)s->spb * s->sch * 2);
+        while (blk && iu + s->salign <= inlen && ou + (uint32_t)s->spb * s->dalign <= outlen) {
+            uint32_t fr = s->stag == 2 ? msadpcm_block(s, in + iu, s->salign, blk) : imaadpcm_block(s, in + iu, s->salign, blk);
+            memcpy(out + ou, blk, (size_t)fr * s->dalign);
+            iu += s->salign; ou += fr * s->dalign;
+        }
+        free(blk);
+    } else {
+        /* PCM: each destination frame from the source position it maps to, interpolated linearly when the rate changes */
+        uint32_t sfb = s->sch * s->sbits / 8, sframes = inlen / sfb, dframes = outlen / s->dalign;
+        for (uint32_t f = 0; f < dframes; f++) {
+            uint64_t num = (uint64_t)f * s->srate;
+            uint32_t i0 = (uint32_t)(num / s->drate);
+            if (i0 >= sframes) break;
+            uint32_t frac = (uint32_t)(num % s->drate);
+            int v[2];
+            for (int c = 0; c < 2; c++) {
+                int sc = c < s->sch ? c : 0, a, b;
+                const uint8_t* p0 = in + (uint64_t)i0 * sfb, *p1 = in + (uint64_t)(i0 + 1 < sframes ? i0 + 1 : i0) * sfb;
+                if (s->sbits == 8) { a = (p0[sc] - 128) << 8; b = (p1[sc] - 128) << 8; }
+                else { a = (int16_t)(p0[2 * sc] | p0[2 * sc + 1] << 8); b = (int16_t)(p1[2 * sc] | p1[2 * sc + 1] << 8); }
+                v[c] = frac ? a + (int)(((int64_t)(b - a) * frac) / s->drate) : a;
+            }
+            if (s->dch == 1 && s->sch == 2) v[0] = (v[0] + v[1]) / 2;
+            for (int c = 0; c < s->dch; c++) {
+                int x = s->dch == 2 && s->sch == 1 ? v[0] : v[c];
+                if (s->dbits == 8) out[ou++] = (uint8_t)((x >> 8) + 128);
+                else { out[ou++] = (uint8_t)x; out[ou++] = (uint8_t)(x >> 8); }
+            }
+            iu = (uint32_t)(((uint64_t)(f + 1) * s->srate + s->drate - 1) / s->drate) * sfb;
+        }
+        if (iu > sframes * sfb) iu = sframes * sfb;
+    }
+    ST32(ASH_SRCUSED(h), iu);
+    ST32(ASH_DSTUSED(h), ou);
+    ST32(h + 4, (uint32_t)LD32(h + 4) | 0x10000);   /* ACMSTREAMHEADER_STATUSF_DONE */
+    RET(0);
+}
+/* the PCM format a source decodes to: ADPCM keeps channels and rate at 16 bits; PCM is offered as it is */
+HLE(acmFormatSuggest)
+{
+    uint64_t src = A2, dst = A3;
+    AcmStream t;
+    memset(&t, 0, sizeof t);
+    if (!src || !dst || (uint32_t)A4 < 16 || !acm_read_src(&t, src)) { RET(ACMERR_NOTPOSSIBLE); return; }
+    uint16_t bits = t.stag == 1 ? t.sbits : 16;
+    ST16(dst, 1); ST16(dst + 2, t.sch); ST32(dst + 4, t.srate);
+    ST32(dst + 8, t.srate * t.sch * bits / 8); ST16(dst + 12, (uint16_t)(t.sch * bits / 8)); ST16(dst + 14, bits);
+    if ((uint32_t)A4 >= 18) ST16(dst + 16, 0);
+    RET(0);
+}
+/* ACM_METRIC_MAX_SIZE_FORMAT (50): the largest format structure, MS ADPCM's with its seven coefficient pairs */
+HLE(acmMetrics)
+{
+    if ((uint32_t)A2 == 50 && A3) { ST32(A3, 50); RET(0); return; }
+    if (A3) ST32(A3, 0);
+    RET(ACMERR_NOTPOSSIBLE);
+}
 HLE(timeGetDevCaps) { if (A1 && (uint32_t)A2 >= 8) { ST32(A1, 1); ST32(A1 + 4, 1000000); } RET(0); }
 
-/* ---- DirectSound capture and enumeration: no microphones; one output device for enumeration ---- */
-HLE(DirectSoundCaptureCreate) { if (A2) ST64(A2, 0); RET(0x88780078); }   /* DSERR_NODRIVER */
-HLE(DirectSoundCaptureEnumerateW) { RET(0); }
-HLE(DirectSoundEnumerateW) { RET(0); }
-HLE(DirectSoundEnumerateA) { RET(0); }
+/* ---- DirectSound enumeration (capture itself is in hle_dsound.c): one output device ---- */
+/* as Windows does: the primary driver (NULL GUID) first, then the device under its own GUID; a FALSE return stops it.
+   UE2's audio setup and the OpenAL router it loads pick their output device from this list */
+static void ds_enumerate(CPU* c, int wide)
+{
+    static const uint8_t guid[16] = { 0x55, 0x45, 0x57, 0x41, 0x53, 0x4D, 0x44, 0x53, 0x8A, 0x10, 0x00, 0xA0, 0xC9, 0x0D, 0x53, 0x01 };
+    uint64_t cb = A1, ctx = A2;
+    if (!cb) { RET(0x80070057); return; }
+    uint64_t g = g_calloc(16 + 3 * 128);
+    if (!g) { RET(0x8007000E); return; }
+    memcpy(G2H(g), guid, 16);
+    const char* names[2] = { "Primary Sound Driver", "Web Audio Output" };
+    for (int i = 0; i < 2; i++) {
+        uint64_t desc = g + 16, mod = g + 16 + 256;
+        if (wide) { utf8_to_wstr(names[i], desc, 64); utf8_to_wstr(i ? "uewasm.audio" : "", mod, 64); }
+        else { strcpy((char*)G2H(desc), names[i]); strcpy((char*)G2H(mod), i ? "uewasm.audio" : ""); }
+        uint64_t a[4] = { i ? g : 0, desc, mod, ctx };
+        if (!(uint32_t)rt_invoke(c, cb, 4, a)) break;
+    }
+    g_free(g);
+    RET(0);
+}
+HLE(DirectSoundEnumerateW) { ds_enumerate(c, 1); }
+/* capture devices: with ?mic=1 the primary capture driver and the browser's microphone; none otherwise */
+static void dsc_enumerate(CPU* c, int wide)
+{
+    static const uint8_t guid[16] = { 0x55, 0x45, 0x57, 0x41, 0x53, 0x4D, 0x49, 0x43, 0x8A, 0x10, 0x00, 0xA0, 0xC9, 0x0D, 0x53, 0x02 };
+    uint64_t cb = A1, ctx = A2;
+    if (!cb) { RET(0x80070057); return; }
+    if (host_query_int("mic") <= 0) { RET(0); return; }
+    uint64_t g = g_calloc(16 + 3 * 128);
+    if (!g) { RET(0x8007000E); return; }
+    memcpy(G2H(g), guid, 16);
+    const char* names[2] = { "Primary Sound Capture Driver", "Web Microphone" };
+    for (int i = 0; i < 2; i++) {
+        uint64_t desc = g + 16, mod = g + 16 + 256;
+        if (wide) { utf8_to_wstr(names[i], desc, 64); utf8_to_wstr(i ? "uewasm.mic" : "", mod, 64); }
+        else { strcpy((char*)G2H(desc), names[i]); strcpy((char*)G2H(mod), i ? "uewasm.mic" : ""); }
+        uint64_t a[4] = { i ? g : 0, desc, mod, ctx };
+        if (!(uint32_t)rt_invoke(c, cb, 4, a)) break;
+    }
+    g_free(g);
+    RET(0);
+}
+HLE(DirectSoundCaptureEnumerateW) { dsc_enumerate(c, 1); }
+HLE(DirectSoundCaptureEnumerateA) { dsc_enumerate(c, 0); }
+HLE(DirectSoundEnumerateA) { ds_enumerate(c, 0); }
 
 /* ---- other graphics APIs games probe for ---- */
 HLE(DXVA2CreateDirect3DDeviceManager9) { if (A1) ST32(A1, 0); if (A2) ST64(A2, 0); RET(0x80004001); }
@@ -782,12 +1061,74 @@ HLE(MapVirtualKeyExW) { hle_MapVirtualKeyW(c); }
 HLE(MapVirtualKeyExA) { hle_MapVirtualKeyW(c); }
 HLE(ToUnicodeEx) { hle_ToUnicode(c); }
 HLE(XInputGetKeystroke) { RET(4306); }   /* ERROR_EMPTY: no queued pad keystrokes */
-/* winmm joysticks: none plugged in (pads come through XInput) */
+/* winmm joysticks (UE1/UE2's WinDrv reads its joystick this way): the browser's gamepads 0-3 as joysticks 0-3, laid
+   out the way Windows presents an Xbox controller. Joystick 0 always answers (centred until a pad appears: the browser
+   only reveals a pad after it is touched, later than games look); 1-3 only while connected. */
+int pad_get(int i, uint16_t* buttons, uint8_t* triggers, int16_t* sticks);
+static int joy_read(uint32_t id, uint32_t axes[6], uint32_t* btns, uint32_t* pov)
+{
+    uint16_t b = 0;
+    uint8_t t[2] = { 0, 0 };
+    int16_t s[4] = { 0, 0, 0, 0 };
+    if (id >= 4) return 0;
+    if (!pad_get((int)id, &b, t, s) && id) return 0;
+    axes[0] = (uint32_t)(s[0] + 32768);                         /* X: left stick */
+    axes[1] = (uint32_t)(32767 - s[1]);                         /* Y: down is positive */
+    axes[2] = (uint32_t)(32767 + (t[0] - t[1]) * 128);          /* Z: left trigger up, right trigger down, as Windows does */
+    axes[3] = (uint32_t)(32767 - s[3]);                         /* R: right stick Y */
+    axes[4] = (uint32_t)(s[2] + 32768);                         /* U: right stick X */
+    axes[5] = 32767;
+    static const uint16_t map[10] = { 0x1000, 0x2000, 0x4000, 0x8000, 0x100, 0x200, 0x20, 0x10, 0x40, 0x80 };   /* A B X Y LB RB Back Start LS RS */
+    *btns = 0;
+    for (int i = 0; i < 10; i++) if (b & map[i]) *btns |= 1u << i;
+    int up = b & 1, down = (b >> 1) & 1, left = (b >> 2) & 1, right = (b >> 3) & 1;
+    int dx = right - left, dy = down - up;
+    static const uint32_t dirs[3][3] = { { 31500, 0, 4500 }, { 27000, 0xFFFF, 9000 }, { 22500, 18000, 13500 } };
+    *pov = dirs[dy + 1][dx + 1];
+    return 1;
+}
 HLE(joyGetNumDevs) { RET(16); }
-HLE(joyGetPosEx) { RET(167); }   /* JOYERR_UNPLUGGED */
-HLE(joyGetPos) { RET(167); }
-HLE(joyGetDevCapsW) { RET(167); }
-HLE(joyGetDevCapsA) { RET(167); }
+HLE(joyGetPosEx)
+{
+    uint32_t ax[6], btn, pov;
+    if (!A2 || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }   /* JOYERR_UNPLUGGED */
+    for (int i = 0; i < 6; i++) ST32(A2 + 8 + 4ull * i, ax[i]);
+    ST32(A2 + 32, btn);
+    uint32_t n = 0;
+    for (uint32_t v = btn; v; v &= v - 1) n++;
+    ST32(A2 + 36, n);
+    ST32(A2 + 40, pov);
+    RET(0);
+}
+HLE(joyGetPos)
+{
+    uint32_t ax[6], btn, pov;
+    if (!A2 || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }
+    ST32(A2, ax[0]); ST32(A2 + 4, ax[1]); ST32(A2 + 8, ax[2]); ST32(A2 + 12, btn & 15);
+    RET(0);
+}
+/* JOYCAPS: ids, product name, axis ranges, buttons, polling periods, R/U/V ranges, caps, axes, buttons, registry key */
+static void joy_caps(CPU* c, int wide)
+{
+    uint32_t ax[6], btn, pov;
+    uint64_t p = A2;
+    if (!p || !joy_read((uint32_t)A1, ax, &btn, &pov)) { RET(167); return; }
+    uint32_t nb = wide ? 64 : 32, size = wide ? 728 : 404;
+    if ((uint32_t)A3 && (uint32_t)A3 < size) size = (uint32_t)A3;
+    memset(G2H(p), 0, size);
+    ST16(p, 0x045E); ST16(p + 2, 0x028E);                    /* Microsoft, Xbox 360 controller */
+    if (wide) utf8_to_wstr("Web Gamepad", p + 4, 32); else strcpy((char*)G2H(p + 4), "Web Gamepad");
+    uint64_t q = p + 4 + nb;
+    ST32(q + 4, 65535); ST32(q + 12, 65535); ST32(q + 20, 65535);     /* X, Y, Z: 0-65535 */
+    ST32(q + 24, 10);                                                 /* buttons */
+    ST32(q + 28, 10); ST32(q + 32, 1000);                             /* polling period, ms */
+    ST32(q + 40, 65535); ST32(q + 48, 65535); ST32(q + 56, 65535);    /* R, U, V */
+    ST32(q + 60, 0x01 | 0x02 | 0x04 | 0x10 | 0x40);                   /* JOYCAPS_HASZ | HASR | HASU | HASPOV | POVCTS */
+    ST32(q + 64, 6); ST32(q + 68, 5); ST32(q + 72, 32);               /* max axes, axes, max buttons */
+    RET(0);
+}
+HLE(joyGetDevCapsW) { joy_caps(c, 1); }
+HLE(joyGetDevCapsA) { joy_caps(c, 0); }
 HLE(joySetCapture) { RET(167); }
 HLE(joyReleaseCapture) { RET(0); }
 HLE(SetHandleCount) { RET(A1); }   /* obsolete: the count asked for */
@@ -840,3 +1181,63 @@ HLE(LoadStringA) { if (A3 && A4) ST8(A3, 0); RET(0); }
 STUB(RegDeleteKeyA, 0)
 STUB(CreateSymbolicLinkA, 0)
 STUB(CreateHardLinkA, 0)
+
+/* ---- the rest of what Unreal Engine 2's Window.dll, WinDrv and Game.exe import (Shrek 2 found them): mostly the
+   editor's menus and dialogs, which a game never opens, plus a few calls the game itself makes at start-up ---- */
+void hle_PostThreadMessageW(CPU*);
+void hle_DefWindowProcW(CPU*);
+void hle_GetTextExtentPoint32W(CPU*);
+void hle_StringFromGUID2(CPU*);
+HLE(PostThreadMessageA) { hle_PostThreadMessageW(c); }
+HLE(DefMDIChildProcW) { hle_DefWindowProcW(c); }
+HLE(DefMDIChildProcA) { hle_DefWindowProcW(c); }
+HLE(GetTextExtentPoint32A) { hle_GetTextExtentPoint32W(c); }
+HLE(GetCursor) { RET(0x10003); }                      /* the arrow cursor's handle */
+HLE(SetKeyboardState) { RET(1); }
+/* GetProcessWorkingSetSize(process, SIZE_T* min, SIZE_T* max): Windows' defaults */
+HLE(GetProcessWorkingSetSize) { if (A2) STP(A2, 200u << 10); if (A3) STP(A3, 1380u << 10); RET(1); }
+/* global atoms: a fresh one each time (string atoms run from 0xC000) */
+static uint32_t next_atom = 0xC000;
+HLE(GlobalAddAtomW) { RET(next_atom < 0xFFFF ? next_atom++ : 0); }
+HLE(GlobalAddAtomA) { RET(next_atom < 0xFFFF ? next_atom++ : 0); }
+HLE(GlobalDeleteAtom) { RET(0); }
+/* StringFromCLSID(clsid, LPOLESTR*): "{...}" in memory the caller frees with CoTaskMemFree */
+HLE(StringFromCLSID)
+{
+    uint64_t out = A2, s = g_alloc(80);
+    if (!out || !s) { RET(0x8007000E); return; }
+    CPU t = *c;
+    t.r[1] = A1; t.r[2] = s; t.r[8] = 39;               /* StringFromGUID2(clsid, buffer, 39), arguments as rt_hle32 widens them */
+    hle_StringFromGUID2(&t);
+    STP(out, s);
+    RET(0);
+}
+HLE(DrawTextA) { RET(16); }                             /* the height of one line of text */
+HLE(DrawTextExA) { RET(16); }
+HLE(ExtTextOutA) { RET(1); }
+HLE(DrawFocusRect) { RET(1); }
+HLE(DrawEdge) { RET(1); }
+HLE(SetROP2) { RET(13); }                               /* the previous mode: R2_COPYPEN */
+HLE(CreateDCA) { RET(0x70003); }                        /* as CreateDCW: the screen's device context */
+HLE(CreateDIBitmap) { RET(0x90007); }                  /* a bitmap handle, as CreateDIBSection gives: UE2's splash checks it is not NULL */
+/* menus: none are shown, so a menu has no items and changes to it succeed */
+static uint64_t next_menu = 0x7A000200;
+HLE(LoadMenuW) { RET(next_menu++); }
+HLE(LoadMenuA) { RET(next_menu++); }
+HLE(SetMenu) { RET(1); }
+HLE(GetSubMenu) { RET(0); }
+HLE(GetMenuItemCount) { RET(0); }
+HLE(GetMenuState) { RET(0xFFFFFFFFu); }                 /* no such item */
+HLE(GetMenuItemInfoW) { RET(0); }
+HLE(GetMenuItemInfoA) { RET(0); }
+HLE(SetMenuItemInfoW) { RET(1); }
+HLE(SetMenuItemInfoA) { RET(1); }
+HLE(InsertMenuItemA) { RET(1); }
+/* deferred window positions: windows here have no layout to batch */
+HLE(BeginDeferWindowPos) { RET(0x7B000001); }
+HLE(EndDeferWindowPos) { RET(1); }
+HLE(CreateDialogIndirectParamA) { RET(0); }
+HLE(GetDlgCtrlID) { RET(0); }
+HLE(ChooseColorA) { RET(0); }                           /* cancelled */
+HLE(Shell_NotifyIconA) { RET(1); }
+HLE(Shell_NotifyIconW) { RET(1); }

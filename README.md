@@ -69,6 +69,8 @@ release ships them.
    - Direct3D 11/DXGI on WebGPU: DXBC shaders are translated to WGSL (`dxbc_wgsl.c`), including geometry shaders
      (emulated with compute), typed buffers read and written in their real formats, UAV-only passes, background
      pipeline compilation and GPU timestamp queries;
+   - DirectSound (secondary buffers, notifications, device enumeration, and DirectSound3D buffers and listener with
+     distance rolloff and stereo panning, as UE2 games and the OpenAL router they load use it);
    - XAudio2 2.7 (mixer, submixes, reverb, X3DAudio) and WASAPI on an AudioWorklet; Ogg Vorbis and VP8/VP9 video
      are decoded natively or by the browser's hardware decoder where the game ships libvorbis/libvpx.
 
@@ -130,8 +132,9 @@ Here are the games used for Testing and some screenshots of the tool working
 | Rocket League | ✅ Works (menus and offline matches, with readable UI text; needs about 7 GB of game memory, `--mem64`) | - | UE 3 (64-bit, D3D11) | PR 0.1.4 |
 | Meccha Chameleon | ✅ Works (menus, cloud save, hosting a lobby and playing in it; EOS and Steam stand-ins) | ~35 FPS | UE 5 | Unreleased (after 0.1.4) |
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
+| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays the DreamWorks intro movie; stops when the second movie opens (D3DDrv draws the first movie's destroyed object) | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
 
-Unreal Engine 2 is not in this table yet: the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
+Shrek 2 is the first retail Unreal Engine 2 game run (see the table); beyond it, the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
 sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, but have not been
 verified against a retail build. See
@@ -353,13 +356,15 @@ The tests are one Rust tool, `uewtest` (`rustlift/src/bin/uewtest/`, built with 
 program with MSVC, recompiles it, and compares the original exe with the native recompile and the web build:
 
 ```
-uewtest run                  # C, C++ STL, threads, files: original exe vs native recompile vs wasm
+uewtest run                  # C, C++ STL, threads, files, DirectSound3D, joysticks, ACM decoding: original exe vs native recompile vs wasm
 uewtest run --threads real   # the same with guest threads on several cores
 uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest memory (addresses past 4 GB)
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
 uewtest gfx webgpu srgb      # the same on an sRGB swap chain (must not come out darker)
 uewtest gfx webgpu d3d9      # the Direct3D 9 version (32-bit, Shader Model 3)
-uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, a point list)
+uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, plain and lit point lists, gamma ramp)
+uewtest gfx webgpu d3d8 gamma   # the same with ?gamma=1: the test's dark gamma ramp applied, every checked pixel a quarter as bright
+uewtest mic                  # DirectSound capture: the web build with ?mic=1 and the browser's fake microphone must hear its tone
 uewtest isa --wasm           # ~1200 instruction forms on random inputs: real CPU vs recompiled, bit-exact
 uewtest web                  # game files over HTTP (raw and deflated, with and without Range) and saved progress
 uewtest net                  # real TCP, UDP, HTTPS (Schannel, libcurl-style checks, a full download) and hashing through WISP vs native
@@ -436,6 +441,9 @@ the same D3D9→WGSL translator as game shaders. It covers:
 - any `SetLight` index up to 127 (the first eight enabled lights are used, packed in index order), D3D's default light
   for `LightEnable` on a light that was never set, and `SetSoftwareVertexProcessing` (accepted; the same pipeline runs);
 - D3D8's `D3DRS_ZBIAS` (UE2's decals), mapped to D3D9's `DEPTHBIAS` with d3d8to9's scale;
+- `ProcessVertices` (D3D9 and D3D8) on the CPU: positions to screen space through the current transforms and viewport,
+  colours and texture coordinates copied, and fixed-function lighting (material sources, ambient, directional, point
+  and spot lights) when it is on; texture-coordinate generation and specular are not applied there;
 - the existing alpha test, render state, sampler state, blending, depth/stencil and scissor handling.
 
 Generated shaders are cached by the shape of the state (declaration, texture stages, light types, blend mode), so
@@ -471,11 +479,59 @@ fixed-function path even if the ini still asks for shaders. The first fixed-func
 `[d3d9] fixed-function pipeline: generated vertex/pixel shaders …`; starting a 32-bit game also logs
 `[d3d8] Direct3D 8 compatibility layer ready`. If neither line appears, the game did not create a D3D8/D3D9 device.
 
-Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices`, and
-point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
+Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices` with a
+vertex shader, and point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
 skipped). User clip planes are tested per pixel against the world position instead of clipping geometry, and points
-are flat screen-space quads: they keep the vertex's colour and texture coordinates, but are not lit or skinned. No retail
+are flat screen-space quads: they keep the vertex's texture coordinates and are lit on the CPU like `ProcessVertices`
+(diffuse and ambient), but are not skinned. No retail
 UE2 build has been used to verify these paths yet, so include a saved log with any UE2 bug report.
+
+UE2 audio goes through DirectSound, directly or through the OpenAL32.dll its ALAudio driver loads. Device enumeration
+lists the primary driver and one output device, and buffers created with `DSBCAPS_CTRL3D` support
+`IDirectSound3DBuffer`, with `IDirectSound3DListener` on the primary buffer. Position, minimum/maximum distance,
+rolloff, orientation and head-relative mode set each 3D buffer's volume and stereo pan; the sound cone (inside and
+outside angles, outside volume) quiets a source facing away, and the source's and listener's velocities shift its pitch
+(Doppler, scaled by the distance and Doppler factors). Deferred settings apply at once. Effects (`IDirectSoundFXGargle`
+and the like) and EAX property sets are not implemented.
+
+Voice chat (UT2004's, for one) records through DirectSound capture. With `?mic=1` in the page address the build lists
+a "Web Microphone" capture device. Capture buffers (8/16-bit PCM, mono or stereo, at the game's rate) then fill from
+the browser's microphone, with `Lock`, the capture/read cursors, looping and position notifications. The browser asks
+for the microphone the first time a game creates a capture buffer. Without the switch there is no capture device
+(`DSERR_NODRIVER`), so a game turns voice chat off instead of the page asking for the microphone unprompted.
+
+The audio compression manager decodes the ADPCM formats Windows ships codecs for (MS ADPCM and IMA ADPCM, mono and
+stereo) to 16-bit PCM, bit for bit as Windows does, and converts PCM between 8 and 16 bits, mono and stereo, and sample
+rates (rate changes by linear interpolation): `acmStreamOpen`, `acmStreamSize`, `acmStreamPrepareHeader`,
+`acmStreamConvert`, `acmFormatSuggest` and `acmMetrics`. Encoding to ADPCM is not offered.
+
+`SetGammaRamp` (UE2's brightness, contrast and gamma settings) is kept and applied when the frame is presented: the
+frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a windowed device keeps the ramp without
+applying it; `?gamma=1` in the page address applies it to a windowed game too. `GetGammaRamp` returns the ramp set, or
+the identity before one is.
+
+Getting a retail UE2 game (Shrek 2) running took several fixes that any game of its era benefits from:
+
+- DLLs the exe does not import (UE2's drivers and package DLLs) start at their first `LoadLibrary`, as on Windows,
+  instead of at process start. Their static constructors registered names before Core had initialised, and UE2
+  stopped with `Hardcoded name 0 was duplicated`.
+- MMX is lifted: UE2's `appMemcpy` takes its MMX/`movntq` path whenever the CPU has SSE, as Bink and Pixomatic do too.
+  The lifter also follows the computed jump of AMD's memcpy (`neg ecx; add ecx, END; jmp ecx` into a run of `movsd`),
+  and jump tables indexed with a negated count (msvcr70's backward `memmove`).
+- Deep call chains move to a fresh host stack: UE2 loads a class's fields recursively, deeper than a browser's ~1 MB
+  WebAssembly stack. Every 96 nested indirect calls the chain continues on a new coroutine; an exception caught on an
+  outer stack unwinds the inner ones first.
+- `IDirect3DSurface8` has its own vtable (it is not a resource in D3D8), D3D8/D3D9 render targets refuse `LockRect`
+  unless created lockable, `DirectDrawCreate` answers with an `IDirectDraw7` that reports video memory,
+  `GetClassInfoEx` knows the system controls, the rich edit DLLs load as stand-ins, and freed heap blocks wait in a
+  short queue before reuse, as Windows' low-fragmentation heap does.
+
+Joysticks: UE2's WinDrv reads its joystick through winmm (`joyGetPosEx`) or DirectInput, and both now see the
+browser's gamepads (the same ones XInput reads). winmm joysticks 0-3 report the left stick as X/Y, the triggers as Z,
+the right stick as R/U, ten buttons and the d-pad as a POV. DirectInput lists a "Web Gamepad" game controller with
+`DIJOYSTATE`/`DIJOYSTATE2`, per-axis `DIPROP_RANGE`, `EnumObjects` and buffered events. Joystick 0 is always present,
+centred until a pad appears, because browsers reveal a pad only after it is touched, which is later than games look.
+A W-buffer request (`D3DZB_USEW`) gets an ordinary depth buffer.
 
 ## Unreal Engine 3 games
 
@@ -513,8 +569,8 @@ so there is no separate mode to pick. What differs:
 - Unreal Engine 2 support is experimental: the 64-bit Direct3D 9 fixed-function path and the 32-bit Direct3D 8
   compatibility layer implement lighting, hardware skinning, texture-coordinate generation and transforms,
   cube/volume texture stages, point sprites and point lists, clip planes, fog, state blocks and texture palettes, but
-  have not been verified against a retail build. RT/N-patches, `ProcessVertices` and shader-drawn point lists are
-  still unimplemented.
+  have not been verified against a retail build. DirectSound3D has distance, panning, cones and Doppler but no effects
+  or EAX; voice-chat capture needs `?mic=1`. RT/N-patches and shader-drawn point lists are still unimplemented.
 - Unreal Engine 3 support: Rocket League plays offline matches and Dishonored reaches its main menu. Other UE3 games
   haven't been tried and may stop at a call nothing tested has needed yet. The Direct3D 9 layer has no hardware shadow
   maps, so UE3 falls back to its colour shadow maps.

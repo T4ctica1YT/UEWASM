@@ -728,3 +728,11 @@ void sched_set_prio(void) { if (!K->current->prio) { K->current->prio = 1; K->np
 /* real threads: the holder is running on another core */
 void rt_cas_miss(CPU* c) { (void)c; }
 #endif
+
+#ifdef UEW_THREADS
+/* real threads: deep chains are not moved to fresh stacks (each guest thread runs on its carrier's own) */
+#include <setjmp.h>
+int sched_call_deep(CPU* c, uint64_t target) { (void)c; (void)target; return 0; }
+int sched_deep_level(void) { return 0; }
+void sched_cross_jump(void* jb, int level) { (void)level; longjmp(*(jmp_buf*)jb, 1); }
+#endif

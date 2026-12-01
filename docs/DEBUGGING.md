@@ -51,6 +51,26 @@ A native test build (`native.exe`) that crashes in the runtime prints `[crash] h
 pointer leaves its caller's address on top. Look the RVAs up in `native.map` beside the exe (symbol addresses there
 start at `0x140000000`) to name the runtime function.
 
+## The game's own log and error text: `?gamelog=1`, `?peek=<hex>`
+
+`?gamelog=1` copies whatever the game writes to a `.log` file (Unreal's `Game.log`, UE3/UE4's `Launch.log`) into the
+console, line by line, as `[gamelog] …`. An error raised before the log file opens never reaches it; Unreal Engine 2
+keeps that text in `GErrorHist`. `?peek=<hex>` prints guest memory at an address, as UTF-16 and as ANSI, when the
+runtime traps and at each C++ exception `?sehdebug=1` logs:
+
+```
+[peek] 10ac99e8 as UTF-16: Assertion failed: Bitmap.LoadFile(Filename) [File:..\..\Engine\Inc\UnEngineWin.h] [Line: 37]
+```
+
+The peek also prints the first 32 dwords there, which shows a stack frame (the trap line gives `rsp`) or an object.
+`?scanval=<hex>` lists the guest addresses holding a dword when the runtime traps: scanning for a class's vtable
+finds its live objects (none means it was destroyed and its memory reused).
+
+`UEWASM_BROWSER_FLAGS` adds flags to the browser `uewasm-cli test` starts (space-separated), for example
+`--js-flags=--stack-size=30000` to see whether a `RangeError: Maximum call stack size exceeded` is deep recursion
+(it goes away) or endless recursion (it only takes longer). `?filetrace=1` also logs each file's first reads and any
+short read.
+
 ## What the game called last: `?tracering=1`
 
 Keeps the last 64 system calls (Windows API and COM methods) quietly and prints them when the game traps:
@@ -165,6 +185,9 @@ Unreal Engine 3 relies on this: a failed package or class load is thrown and cau
 
 - A catch that lands on an address the lifter didn't make an entry point stops with `catch continuation is not a
   lifted entry point`: the funclet's `mov eax, continuation; ret` wasn't recognised by `eh32.rs`.
+- In cooperative builds a deep call chain may run on a fresh host stack (`[thread] deep guest call chain: continuing
+  on a fresh host stack`). A catch whose frame is on an outer stack still works: the inner stacks end first and the
+  jump is made again from the stack that holds the frame (`sched_cross_jump` in `runtime/sched.c`).
 
 ## Online sign-in errors
 

@@ -28,10 +28,23 @@ typedef struct GThread {
     struct GThread* all_next;                /* real-thread builds: every thread, for lookups by id */
     int lockd;                               /* real-thread builds: its depth in the global lock while switched out */
     void* eh;                                /* 32-bit games: frames that can catch C++ exceptions (rt.c) */
+    /* deep call chains (cooperative builds): how many fresh host stacks the thread is running on top of its own, the
+       innermost one, and a jump to an outer stack waiting for the inner ones to end */
+    int deep;
+    struct Deep* deep_top;
+    void* pend;
+    int pend_level;
 } GThread;
 typedef int (*SchedCheck)(GThread* t);
 /* runs other threads until check(current) holds (1) or the deadline passes (0) */
 int sched_block(CPU* c, SchedCheck check, uint64_t deadline_ns);
+/* runs a guest call on a fresh host stack, the calling thread's own stack waiting until it returns (UE2's object loading
+   recurses deeper than a browser's ~1 MB WebAssembly stack holds); 0 when not available, and the caller calls normally */
+int sched_call_deep(CPU* c, uint64_t target);
+/* the host stack the current thread is on (0 = its own), and a longjmp to a buffer made on stack `level`: straight
+   there when it is this stack, else after the stacks above it have ended */
+int sched_deep_level(void);
+void sched_cross_jump(void* jb, int level);
 /* the same, for something the browser finishes (download, GPU work): the browser gets frequent turns meanwhile */
 int sched_block_ext(CPU* c, SchedCheck check, uint64_t deadline_ns);
 extern int host_ext_waits;

@@ -57,7 +57,7 @@ in `runtime/*.c` by scanning the source, so adding one is enough to bind it. Arg
 | Files | What they cover |
 |---|---|
 | `rt.c`, `rt.h` | function table, indirect calls, CPUID, exceptions, guest memory |
-| `sched.c` / `sched_mt.c` | guest threads: green threads on one browser thread, or real threads on several cores (`--threads real`) |
+| `sched.c` / `sched_mt.c` | guest threads: green threads on one browser thread, or real threads on several cores (`--threads real`); in cooperative builds, deep call chains continue on fresh host stacks (`sched_call_deep`) |
 | `host.c`, `host_web.c`, `host_fs.c` | the boundary to the browser or the native host: time, files, idle, frames |
 | `hle_kernel32.c`, `hle_file.c`, `hle_sync.c`, `hle_process.c`, `hle_misc.c`, `hle_more.c`, `hle_extra.c`, `hle_compat.c` | kernel32 and friends: memory, files, mappings, synchronisation, processes |
 | `hle_user32.c`, `hle_win32.c` | windows, messages, input |

@@ -266,6 +266,9 @@ int host_audio_queued(void)
     return (int)(audio_written - played);
 }
 void host_audio_write(const float* frames, int count) { (void)frames; audio_written += (uint64_t)count; }
+/* no microphone in native builds */
+int host_mic_open(int rate) { (void)rate; return 0; }
+int host_mic_read(float* out, int max) { (void)out; (void)max; return 0; }
 #endif
 
 #ifdef _WIN32

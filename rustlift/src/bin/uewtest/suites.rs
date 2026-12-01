@@ -368,9 +368,54 @@ fn png_pixels(data: &[u8]) -> impl Fn(usize, usize) -> (u8, u8, u8) {
 
 /// the D3D11 triangle (or D3D9, or a volume texture): the recompiled build matches the original, then it renders in a
 /// headless browser and its pixels are checked
+/// DirectSound capture in the browser: tests/audio/dscapture.c built 32-bit, its web build opened with ?mic=1 in a browser
+/// whose fake microphone plays a tone (and grants the permission), passing when the program reports it heard sound.
+/// The original and the native recompile run too, without a microphone switch, for their log only.
+pub fn mic(_args: &[String]) -> bool {
+    let out_dir = bin_dir("mic");
+    let env = msvc("x86");
+    let exe = out_dir.join("dscapture.exe");
+    cl(&env, &[s("/nologo"), s("/O2"), s("/MT"), format!("/Fe:{}", exe.display()), format!("/Fo:{}\\", out_dir.display()),
+               util::ps(&tests_dir().join("audio/dscapture.c"))], &out_dir);
+    let r = run(Command::new(&exe).current_dir(&out_dir), T600).stdout;
+    println!("original: {}", r.trim().replace('\n', " | "));
+    let out = out_dir.join("recomp");
+    recompile(&exe, &out, 256, &[]);
+    let nat = native(&out, false);
+    let got = run(Command::new(&nat).arg("--image").arg(out.join("image.bin")).arg("--root").arg(&out_dir).arg("--exe").arg("dscapture.exe"), T600);
+    println!("native  : {}", got.stdout.trim().replace('\n', " | "));
+    let web = wasm(&out, &build::Wasm::default());
+    std::fs::write(web.join("index.html"), r#"<!doctype html><body><canvas id="canvas" width="320" height="200"></canvas><script>var Module={canvas:document.getElementById("canvas"),arguments:["--exe","dscapture.exe"],print:t=>console.log(t),printErr:t=>console.log(t)};</script><script src="game.js"></script></body>"#).unwrap();
+    let srv = cdp::Server::start(&uewserve(), &web, &[]).unwrap_or_else(|e| die(e));
+    let mut b = launch(&["--mute-audio", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"]);
+    let mut page = b.new_page(320, 200).unwrap_or_else(|e| die(e));
+    let url = format!("http://localhost:{}/index.html?mic=1", srv.port);
+    page.goto(&mut b, &url, Duration::from_secs(120)).unwrap_or_else(|e| die(e));
+    let mut heard = None;
+    for _ in 0..60 {
+        let _ = page.wait(&mut b, Duration::from_millis(500));
+        if let Some(l) = page.console.iter().map(|l| text(l).to_string()).find(|l| l.starts_with("capture heard sound:")) {
+            heard = Some(l);
+            break;
+        }
+    }
+    b.close();
+    drop(srv);
+    let logs: Vec<String> = page.console.iter().map(|l| text(l).to_string()).filter(|l| l.starts_with("capture") || l.contains("[dsound]")).collect();
+    println!("browser : {}", logs.join(" | "));
+    let ok = heard.as_deref().map_or(false, |l| l.contains(": yes"));
+    println!("MIC {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
 pub fn gfx(args: &[String]) -> bool {
     let has = |k: &str| args.iter().any(|a| a == k);
     let (d3d8, d3d9, volume, mem64, srgb, debug) = (has("d3d8"), has("d3d9"), has("volume"), has("mem64"), has("srgb"), has("debug"));
+    // gamma (with d3d8): ?gamma=1 applies the dark ramp the test sets, so the checked pixels come out a quarter as bright
+    let gamma = has("gamma");
+    if gamma && !d3d8 {
+        die("gfx: gamma goes with d3d8");
+    }
     if d3d8 && (d3d9 || volume) {
         die("gfx: d3d8 cannot be combined with d3d9 or volume");
     }
@@ -419,7 +464,10 @@ pub fn gfx(args: &[String]) -> bool {
     let srv = cdp::Server::start(&uewserve(), &web, &[]).unwrap_or_else(|e| die(e));
     let mut b = launch(&["--mute-audio", "--ignore-gpu-blocklist", "--use-angle=d3d11", "--enable-unsafe-webgpu"]);
     let mut page = b.new_page(640, 360).unwrap_or_else(|e| die(e));
-    let url = format!("http://localhost:{}/index.html{}", srv.port, if debug { "?debug" } else { "" });
+    let mut q: Vec<&str> = vec![];
+    if debug { q.push("debug"); }
+    if gamma { q.push("gamma=1"); }
+    let url = format!("http://localhost:{}/index.html{}{}", srv.port, if q.is_empty() { "" } else { "?" }, q.join("&"));
     page.goto(&mut b, &url, Duration::from_secs(120)).unwrap_or_else(|e| die(e));
     let _ = page.wait(&mut b, Duration::from_millis(2500));
     let shot = page.screenshot(&mut b).unwrap_or_else(|e| die(e));
@@ -441,15 +489,20 @@ pub fn gfx(args: &[String]) -> bool {
         return ok;
     }
     // clear colour (0.05, 0.1, 0.3): stored as is, or sRGB-encoded on an sRGB back buffer
-    let want = if srgb { (63, 89, 149) } else { (13, 25, 76) };
+    let want = if srgb { (63, 89, 149) } else if gamma { (3, 6, 19) } else { (13, 25, 76) };
     println!("corner pixel {corner:?} (expect about {want:?} clear colour)");
     println!("center pixel {center:?} (expect a mix of red/green/blue from the triangle)");
-    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > 40;
+    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > if gamma { 10 } else { 40 };
     if d3d8 {
         // the fixed-function point list: one 40-pixel yellow XYZRHW point at (560, 60), expanded on the CPU
         let point = px(560, 60);
         println!("point pixel {point:?} (expect about (255, 255, 0): a plain point, no sprite)");
-        ok &= near(point, (255, 255, 0), 40);
+        ok &= near(point, if gamma { (63, 63, 0) } else { (255, 255, 0) }, if gamma { 12 } else { 40 });
+        // a lit point: red material, one white directional light on its normal. The test also sets a dark gamma ramp
+        // on its windowed device, which D3D keeps but does not apply, so these pixels must not get darker
+        let lit = px(80, 60);
+        println!("lit point pixel {lit:?} (expect about (255, 0, 0): lit by the material's red diffuse)");
+        ok &= near(lit, if gamma { (63, 0, 0) } else { (255, 0, 0) }, if gamma { 12 } else { 40 });
     }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok
