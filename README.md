@@ -353,7 +353,7 @@ The tests are one Rust tool, `uewtest` (`rustlift/src/bin/uewtest/`, built with 
 program with MSVC, recompiles it, and compares the original exe with the native recompile and the web build:
 
 ```
-uewtest run                  # C, C++ STL, threads, files, DirectSound3D, joysticks: original exe vs native recompile vs wasm
+uewtest run                  # C, C++ STL, threads, files, DirectSound3D, joysticks, ACM decoding: original exe vs native recompile vs wasm
 uewtest run --threads real   # the same with guest threads on several cores
 uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest memory (addresses past 4 GB)
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
@@ -489,6 +489,11 @@ rolloff, orientation and head-relative mode set each 3D buffer's volume and ster
 outside angles, outside volume) quiets a source facing away, and the source's and listener's velocities shift its pitch
 (Doppler, scaled by the distance and Doppler factors). Deferred settings apply at once. Effects (`IDirectSoundFXGargle`
 and the like), EAX property sets and capture are not implemented.
+
+The audio compression manager decodes the ADPCM formats Windows ships codecs for (MS ADPCM and IMA ADPCM, mono and
+stereo) to 16-bit PCM, bit for bit as Windows does, and converts PCM between 8 and 16 bits, mono and stereo, and sample
+rates (rate changes by linear interpolation): `acmStreamOpen`, `acmStreamSize`, `acmStreamPrepareHeader`,
+`acmStreamConvert`, `acmFormatSuggest` and `acmMetrics`. Encoding to ADPCM is not offered.
 
 `SetGammaRamp` (UE2's brightness, contrast and gamma settings) is kept and applied when the frame is presented: the
 frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a windowed device keeps the ramp without
