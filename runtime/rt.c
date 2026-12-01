@@ -276,8 +276,9 @@ static uint64_t block_cap(uint64_t p)
 }
 
 /* a freed small block waits in a FIFO before it can be handed out again, as Windows' low-fragmentation heap does not
-   give a freed block straight back either: games that read an object shortly after freeing it (Shrek 2 renders its
-   previous movie's object while the next one opens) see what they saw on Windows instead of whatever took its place */
+   give a freed block straight back either: a game that reads an object shortly after freeing it sees what it saw on
+   Windows instead of whatever took its place (engines with their own allocator, such as UE2's FMallocWindows, decide
+   reuse themselves; see hle_bink.c) */
 enum { QUAR_N = 4096, QUAR_BYTES = 8 << 20 };
 static uint64_t quar[QUAR_N];
 static unsigned quar_head, quar_count;
@@ -927,7 +928,12 @@ void rt_peek(void)
     if (sv) {
         int hits = 0;
         for (uint64_t p = 0x10000; p + 4 <= g_mem_used() && hits < 24; p += 4)
-            if ((uint32_t)LD32(p) == sv) { host_log("[peek] %08x found at %llx", sv, (unsigned long long)p); hits++; }
+            if ((uint32_t)LD32(p) == sv) {
+                char hx[16 * 9 + 1];
+                for (int k = 0; k < 16; k++) snprintf(hx + 9 * k, 10, "%08x ", (unsigned)LD32(p + 4ull * k));
+                host_log("[peek] %08x found at %llx: %s", sv, (unsigned long long)p, hx);
+                hits++;
+            }
     }
     uint64_t a = (uint64_t)host_query_hex("peek");
     if (!a) return;

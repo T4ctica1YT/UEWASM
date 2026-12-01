@@ -212,6 +212,8 @@ pub struct Linker {
     pub thunks: Vec<(String, String)>,
     thunk_index: HashMap<String, usize>,
     pub missing: Vec<String>,
+    /// recompiled exports a runtime `guard_<name>` stands in front of: (guard, the export's address, stack bytes)
+    pub guards: Vec<(String, u64, u32)>,
     pub bits: u32,
     sysdir: PathBuf,
     pub end: u64,
@@ -231,7 +233,7 @@ impl Linker {
         }
         let sysdir = windir().join(if bits == 64 { "System32" } else { "SysWOW64" });
         let mut l = Linker { search: s, hle, recompile_system, real_eos, modules: vec![], index: HashMap::new(), thunks: vec![], thunk_index: HashMap::new(),
-                             missing: vec![], bits, sysdir, end: 0, init_order: vec![], sys_ords: HashMap::new() };
+                             missing: vec![], guards: vec![], bits, sysdir, end: 0, init_order: vec![], sys_ords: HashMap::new() };
         l.add(exe)?;
         for e in extra {
             l.add(e)?;
@@ -394,8 +396,26 @@ impl Linker {
                 let (fdll, fname) = (format!("{fdll}.dll"), fname.to_string());
                 self.resolve(&fdll, &fname, depth + 1)
             }
-            Some(Export::Rva(r)) => m.base + r as u64,
+            Some(Export::Rva(r)) => {
+                let a = m.base + r as u64;
+                // a runtime guard_<name> (undecorated) takes the import instead and calls the export itself: checks a
+                // game's use-after-free needs (Shrek 2 hands Bink a freed movie's handle) without reimplementing the DLL
+                let (base, pops) = undecorate(&name);
+                let g = format!("guard_{base}");
+                if self.hle.contains(&g) {
+                    if !self.guards.iter().any(|x| x.0 == g) {
+                        self.guards.push((g.clone(), a, pops));
+                    }
+                    return self.thunk(&g, &n);
+                }
+                a
+            }
         }
+    }
+
+    /// stack bytes a guard pops (the export's stdcall decoration)
+    pub fn guard_pops(&self, name: &str) -> Option<u32> {
+        self.guards.iter().find(|g| g.0 == name).map(|g| g.2)
     }
 
     /// the relocated module images, with every import slot already pointing at its target
@@ -424,5 +444,14 @@ impl Linker {
             out.push(img);
         }
         out
+    }
+}
+
+/// `_Name@28` -> ("Name", 28); undecorated names pop nothing
+fn undecorate(name: &str) -> (String, u32) {
+    let n = name.strip_prefix('_').unwrap_or(name);
+    match n.rsplit_once('@') {
+        Some((b, d)) if !b.is_empty() && d.chars().all(|ch| ch.is_ascii_digit()) && !d.is_empty() => (b.to_string(), d.parse().unwrap_or(0)),
+        _ => (n.to_string(), 0),
     }
 }

@@ -90,6 +90,15 @@ fn refresh_thunks(gen: &Path, runtime: &Path, sc: &mut stdcall::Stdcall) -> usiz
     let null_re = Regex::new(r#"(?m)^    \{NULL, "(\w+)", ("[^"]*"), NULL\},"#).unwrap();
     let new: BTreeSet<String> = null_re.captures_iter(&text).map(|c| c[1].to_string()).filter(|n| hle.contains(n) && !have.contains(n)).collect();
     let extra: BTreeSet<String> = hle.iter().filter(|n| !listed.contains(*n) && !have.contains(*n)).cloned().collect();
+    if !text.contains("rt_guard_count") {
+        text += "const char* const rt_guard_names[] = {0};
+const uint64_t rt_guard_orig[] = {0};
+const size_t rt_guard_count = 0;
+";
+        if new.is_empty() && extra.is_empty() && text.contains("RT_G32") {
+            write_if_changed(&meta, &text);
+        }
+    }
     if !text.contains("RT_G32") {
         text += "const int RT_G32 = 0;\nconst unsigned short rt_thunk_pops[] = {0};\n";
         if new.is_empty() && extra.is_empty() {
@@ -313,7 +322,7 @@ fn recompile(job: &Value) {
         let vals: Vec<String> = thunks
             .iter()
             .map(|(name, dll)| {
-                let v = sc.pops(if dll == "hle" { "" } else { dll }, name);
+                let v = lk.guard_pops(name).or_else(|| sc.pops(if dll == "hle" { "" } else { dll }, name));
                 if v.is_none() && dll != "hle" {
                     unknown.push(name.clone());
                 }
@@ -328,6 +337,12 @@ fn recompile(job: &Value) {
     } else {
         l.push("const unsigned short rt_thunk_pops[] = {0};".into());
     }
+    // runtime guards in front of recompiled exports, and the export each one calls
+    let gn: Vec<String> = lk.guards.iter().map(|g| c_str(&g.0)).chain(std::iter::once("0".to_string())).collect();
+    let ga: Vec<String> = lk.guards.iter().map(|g| format!("0x{:x}ull", g.1)).chain(std::iter::once("0".to_string())).collect();
+    l.push(format!("const char* const rt_guard_names[] = {{{}}};", gn.join(", ")));
+    l.push(format!("const uint64_t rt_guard_orig[] = {{{}}};", ga.join(", ")));
+    l.push(format!("const size_t rt_guard_count = {};", lk.guards.len()));
     l.push("const FnEntry rt_fn_table[] = {".into());
     l.extend(roots.iter().map(|r| format!("    {{0x{r:x}ull, F_{r:x}}},")));
     l.push("    {0, NULL}};".into());
