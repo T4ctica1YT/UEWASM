@@ -3,8 +3,9 @@
    thread into the page's audio output (host_audio_*), with play/write cursors, looping, Lock/Unlock wrap-around and
    position notifications. The primary buffer carries the output format and, through IDirectSound3DListener, the
    listener. Buffers made with DSBCAPS_CTRL3D answer IDirectSound3DBuffer: their position, distances and mode set a
-   distance rolloff and a stereo pan against the listener (deferred settings apply at once; cones and Doppler are
-   kept but not heard). Effects and capture are not implemented. */
+   distance rolloff and a stereo pan against the listener, the sound cone attenuates a source facing away, and the
+   source's and listener's velocities shift its pitch (Doppler). Deferred settings apply at once. Effects and capture
+   are not implemented. */
 #include "com.h"
 #include "sched.h"
 
@@ -86,6 +87,40 @@ static void stopped(Buf* b)
 /* a 3D buffer's left/right gains: inverse-distance rolloff past the minimum distance (held at the maximum), and an
    equal-power pan from where the source lies against the listener's right axis (top x front, D3D's left-handed
    axes). Head-relative positions are already in listener space */
+static float norm3(const float* v) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
+
+/* the cone: full volume inside half the inside angle (seen from the source along its cone orientation), the outside
+   volume (hundredths of a dB) past half the outside angle, a dB-linear blend between */
+static float cone3d(const Buf* b, const float* to_listener, float d)
+{
+    if (b->cone_in >= 360 && b->cone_out >= 360) return 1.0f;
+    float cl = norm3(b->cone_dir);
+    if (cl < 1e-6f || d < 1e-6f) return 1.0f;
+    float cosang = (to_listener[0] * b->cone_dir[0] + to_listener[1] * b->cone_dir[1] + to_listener[2] * b->cone_dir[2]) / (cl * d);
+    if (cosang > 1) cosang = 1;
+    if (cosang < -1) cosang = -1;
+    float ang = acosf(cosang) * 2.0f * 57.29578f;      /* the full cone angle this direction sits on */
+    float in = (float)b->cone_in, out = (float)(b->cone_out < b->cone_in ? b->cone_in : b->cone_out);
+    float db = 0.0f;
+    if (ang >= out) db = (float)b->cone_vol;
+    else if (ang > in && out > in) db = (float)b->cone_vol * (ang - in) / (out - in);
+    return db >= 0 ? 1.0f : powf(10.0f, db / 2000.0f);
+}
+
+/* the Doppler pitch ratio: speed of sound 343.3 m/s, velocities in units per second scaled to metres by the distance
+   factor, both along the line from the source to the listener; DopplerFactor 0 turns it off */
+static double doppler3d(const Buf* b, const float* to_listener, float d)
+{
+    if (L.doppler <= 0 || d < 1e-6f) return 1.0;
+    const float c = 343.3f;
+    float u[3] = { to_listener[0] / d, to_listener[1] / d, to_listener[2] / d };
+    float vs = (b->vel3[0] * u[0] + b->vel3[1] * u[1] + b->vel3[2] * u[2]) * L.dist_factor * L.doppler;
+    float vl = b->mode3 == 1 ? 0.0f : (L.vel[0] * u[0] + L.vel[1] * u[1] + L.vel[2] * u[2]) * L.dist_factor * L.doppler;
+    if (vs > 0.9f * c) vs = 0.9f * c;
+    double r = (double)(c - vl) / (double)(c - vs);
+    return r < 0.25 ? 0.25 : r > 4.0 ? 4.0 : r;
+}
+
 static void gains3d(const Buf* b, float g[2])
 {
     float rel[3];
@@ -106,6 +141,8 @@ static void gains3d(const Buf* b, float g[2])
         float rl = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
         if (rl > 1e-6f) pan = (rel[0] * r[0] + rel[1] * r[1] + rel[2] * r[2]) / (d * rl);
     }
+    float to_l[3] = { -rel[0], -rel[1], -rel[2] };
+    gain *= cone3d(b, to_l, d);
     float a = (pan + 1.0f) * 0.78539816f;
     g[0] = gain * fminf(1.0f, cosf(a) * 1.41421356f);
     g[1] = gain * fminf(1.0f, sinf(a) * 1.41421356f);
@@ -128,7 +165,13 @@ static void mix_loop(CPU* c)
             uint32_t before = (uint32_t)b->pos * b->align;
             float lv = b->vol * (b->pan > 0 ? powf(10.0f, -b->pan / 2000.0f) : 1.0f);
             float rv = b->vol * (b->pan < 0 ? powf(10.0f, b->pan / 2000.0f) : 1.0f);
-            if (b->is3d && b->mode3 != 2) { float g3[2]; gains3d(b, g3); lv = b->vol * g3[0]; rv = b->vol * g3[1]; }
+            if (b->is3d && b->mode3 != 2) {
+                float g3[2], to_l[3];
+                gains3d(b, g3);
+                lv = b->vol * g3[0]; rv = b->vol * g3[1];
+                for (int k = 0; k < 3; k++) to_l[k] = b->mode3 == 1 ? -b->pos3[k] : L.pos[k] - b->pos3[k];
+                step *= doppler3d(b, to_l, norm3(to_l));
+            }
             for (int n = 0; n < PASS; n++) {
                 uint32_t f = (uint32_t)b->pos;
                 if (f >= frames) {

@@ -405,7 +405,9 @@ palette, plain point lists and `XYZRHW` points (expanded like sprites), any `Set
 vertex processing are handled too; the enabled lights are packed in index order into the generator's eight slots. A
 depth buffer larger than the render target is swapped for a same-format surface of the target's size (the log says
 `[d3d9] depth buffer WxH bound with a WxH render target: using a matching … depth surface`). RT and N-patches
-(`D3DRS_PATCHEDGES`) and point lists drawn with a game's shaders are not emulated. `ProcessVertices` runs on the CPU for
+(`D3DRS_PATCHEDGES`) and point lists drawn with a game's shaders are not emulated. Fixed-function points are lit on the
+CPU when lighting is on. `SetGammaRamp` is applied as a final pass when a fullscreen device presents (the log says
+`[d3d9] gamma ramp set: …`; `?gamma=1` applies it to a windowed device too). `ProcessVertices` runs on the CPU for
 the fixed-function path (transform, viewport, colours, texture coordinates and diffuse/ambient lighting) and refuses a
 bound vertex shader with a `[d3d9] ProcessVertices with a vertex shader is not emulated` log line.
 

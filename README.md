@@ -359,7 +359,8 @@ uewtest run --mem64          # the same with 64-bit memory and 5 GB of guest mem
 uewtest gfx webgpu           # D3D11 triangle rendered in a headless browser, checked per pixel (or webgl2)
 uewtest gfx webgpu srgb      # the same on an sRGB swap chain (must not come out darker)
 uewtest gfx webgpu d3d9      # the Direct3D 9 version (32-bit, Shader Model 3)
-uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, a point list)
+uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, plain and lit point lists, gamma ramp)
+uewtest gfx webgpu d3d8 gamma   # the same with ?gamma=1: the test's dark gamma ramp applied, every checked pixel a quarter as bright
 uewtest isa --wasm           # ~1200 instruction forms on random inputs: real CPU vs recompiled, bit-exact
 uewtest web                  # game files over HTTP (raw and deflated, with and without Range) and saved progress
 uewtest net                  # real TCP, UDP, HTTPS (Schannel, libcurl-style checks, a full download) and hashing through WISP vs native
@@ -477,15 +478,22 @@ fixed-function path even if the ini still asks for shaders. The first fixed-func
 Still not implemented: RT and N-patches (`DrawRectPatch`, `DrawTriPatch`, `D3DRS_PATCHEDGES`), `ProcessVertices` with a
 vertex shader, and point lists drawn with a game's own vertex or pixel shader (fixed-function points are expanded; shader points are
 skipped). User clip planes are tested per pixel against the world position instead of clipping geometry, and points
-are flat screen-space quads: they keep the vertex's colour and texture coordinates, but are not lit or skinned. No retail
+are flat screen-space quads: they keep the vertex's texture coordinates and are lit on the CPU like `ProcessVertices`
+(diffuse and ambient), but are not skinned. No retail
 UE2 build has been used to verify these paths yet, so include a saved log with any UE2 bug report.
 
 UE2 audio goes through DirectSound, directly or through the OpenAL32.dll its ALAudio driver loads. Device enumeration
 lists the primary driver and one output device, and buffers created with `DSBCAPS_CTRL3D` support
 `IDirectSound3DBuffer`, with `IDirectSound3DListener` on the primary buffer. Position, minimum/maximum distance,
-rolloff, orientation and head-relative mode set each 3D buffer's volume and stereo pan. Deferred settings apply at once,
-and cones and Doppler are stored but not heard. Effects (`IDirectSoundFXGargle` and the like) and capture are not
-implemented.
+rolloff, orientation and head-relative mode set each 3D buffer's volume and stereo pan; the sound cone (inside and
+outside angles, outside volume) quiets a source facing away, and the source's and listener's velocities shift its pitch
+(Doppler, scaled by the distance and Doppler factors). Deferred settings apply at once. Effects (`IDirectSoundFXGargle`
+and the like), EAX property sets and capture are not implemented.
+
+`SetGammaRamp` (UE2's brightness, contrast and gamma settings) is kept and applied when the frame is presented: the
+frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a windowed device keeps the ramp without
+applying it; `?gamma=1` in the page address applies it to a windowed game too. `GetGammaRamp` returns the ramp set, or
+the identity before one is.
 
 ## Unreal Engine 3 games
 
@@ -523,8 +531,8 @@ so there is no separate mode to pick. What differs:
 - Unreal Engine 2 support is experimental: the 64-bit Direct3D 9 fixed-function path and the 32-bit Direct3D 8
   compatibility layer implement lighting, hardware skinning, texture-coordinate generation and transforms,
   cube/volume texture stages, point sprites and point lists, clip planes, fog, state blocks and texture palettes, but
-  have not been verified against a retail build. DirectSound3D covers distance and panning only (no cones, Doppler or
-  effects). RT/N-patches and shader-drawn point lists are still unimplemented.
+  have not been verified against a retail build. DirectSound3D has distance, panning, cones and Doppler but no effects
+  or EAX. RT/N-patches and shader-drawn point lists are still unimplemented.
 - Unreal Engine 3 support: Rocket League plays offline matches and Dishonored reaches its main menu. Other UE3 games
   haven't been tried and may stop at a call nothing tested has needed yet. The Direct3D 9 layer has no hardware shadow
   maps, so UE3 falls back to its colour shadow maps.
