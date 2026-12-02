@@ -5,6 +5,7 @@
 #define D3D9_CB_INT 256     /* i0-i15, as int bits */
 #define D3D9_CB_BOOL 272    /* b0-b15, .x nonzero = true */
 #define D3D9_CB_EXTRA 288   /* vs: .xy half-pixel offset; ps: .x alpha test D3DCMPFUNC (8 = off), .y reference (0-1) */
+#define D3D9_CB_BUMP 300    /* ps: stage s at 300+2s: BUMPENVMAT00, 01, 10, 11; 301+2s: .x LSCALE, .y LOFFSET */
 #define D3D9_CB_PALETTE 296 /* fixed-function vertex blending: 96 world matrices of 3 rows (see d3d9_ffp.h) */
 #define D3D9_CB_VEC4S 584
 

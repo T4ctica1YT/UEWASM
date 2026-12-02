@@ -507,6 +507,19 @@ pub fn gfx(args: &[String]) -> bool {
         let prog = px(80, 306);
         println!("program pixel {prog:?} (expect about (255, 0, 255): declaration inputs and constants reach the shader)");
         ok &= near(prog, if gamma { (63, 0, 63) } else { (255, 0, 255) }, if gamma { 12 } else { 40 });
+        // pixel shaders 1.1 and 1.4 after the fixed-function vertex stage: texture x green vertex colour + blue constant
+        for (x, v) in [(200, "1.1"), (320, "1.4")] {
+            let p = px(x, 310);
+            println!("ps {v} pixel {p:?} (expect about (0, 255, 255): texture, vertex colour and constant reach the shader)");
+            ok &= near(p, if gamma { (0, 63, 63) } else { (0, 255, 255) }, if gamma { 12 } else { 40 });
+        }
+        // bump mapping: texbeml's luminance (0.5) on a white texture, and bem's matrix applied to a constant offset
+        let beml = px(440, 310);
+        println!("texbeml pixel {beml:?} (expect about (128, 128, 128): the bump luminance scale reaches the shader)");
+        ok &= near(beml, if gamma { (32, 32, 32) } else { (128, 128, 128) }, if gamma { 12 } else { 24 });
+        let bem = px(560, 310);
+        println!("bem pixel {bem:?} (expect about (128, 128, 0): the bump matrix reaches the shader)");
+        ok &= near(bem, if gamma { (32, 32, 0) } else { (128, 128, 0) }, if gamma { 12 } else { 24 });
     }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok

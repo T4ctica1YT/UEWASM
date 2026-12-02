@@ -312,7 +312,7 @@ static struct {
     uint32_t pp[16];                /* present parameters (as given) */
     uint32_t rs[NRS];
     uint32_t ss[21][14];            /* samplers 0-15, dmap 16, vertex 17-20 */
-    uint32_t tss[8][33];            /* D3D9 texture stage state, including COLORARG0 (25) and CONSTANT (32) */
+    uint32_t tss[8][33];            /* D3D9 texture stage state: COLORARG0/ALPHAARG0/RESULTARG 26-28, CONSTANT 32 */
     uint64_t tex[21];
     uint64_t rt[4], ds;
     uint32_t vp[6];
@@ -415,6 +415,12 @@ static void set_cb_extra(void)
     uint32_t tf = S.rs[60];
     p[4] = ((tf >> 16) & 0xFF) / 255.0f; p[5] = ((tf >> 8) & 0xFF) / 255.0f;
     p[6] = (tf & 0xFF) / 255.0f; p[7] = (tf >> 24) / 255.0f;
+    /* each stage's bump-environment matrix, luminance scale and offset (texbem, texbeml, bem) */
+    for (int s = 0; s < 8; s++) {
+        float* b = p + 4 * (D3D9_CB_BUMP - D3D9_CB_EXTRA + 2 * s);
+        for (int k = 0; k < 4; k++) b[k] = f32of(S.tss[s][7 + k]);
+        b[4] = f32of(S.tss[s][22]); b[5] = f32of(S.tss[s][23]); b[6] = b[7] = 0.0f;
+    }
     /* the fixed-function path's stage constants, material and screen transform live in its own buffers (update_ffp);
        writing them here would overwrite a game shader's c240-c255 */
     S.pcb_dirty = 1;
@@ -609,6 +615,7 @@ static void default_state(void)
         S.tss[s][2] = 2; S.tss[s][3] = 1;   /* COLORARG1 texture, COLORARG2 current */
         S.tss[s][5] = 2; S.tss[s][6] = 1;   /* ALPHAARG1 texture, ALPHAARG2 current */
         S.tss[s][11] = (uint32_t)s;         /* TEXCOORDINDEX */
+        S.tss[s][26] = S.tss[s][27] = S.tss[s][28] = 1;     /* COLORARG0, ALPHAARG0, RESULTARG: current */
         S.tss[s][32] = 0xFFFFFFFF;          /* CONSTANT */
     }
     memset(S.light, 0, sizeof S.light);
@@ -1290,7 +1297,7 @@ static void make_backbuffer(void)
 
 static Sh* builtin_vs(int tex);
 static Sh* builtin_ps(int tex);
-static int ffp_shaders(Decl* d, Sh** vs, Sh** ps);
+static int ffp_shaders(Decl* d, Sh** vs, Sh** ps, int for_ps);
 static int ffp_ps_for(Sh* vs, Sh** ps);
 
 static GpuShader* vs_variant(Sh* vs, uint32_t um, uint32_t sm)
@@ -1420,10 +1427,16 @@ static int draw_setup(uint32_t* instances)
     GpuCtx* x = &S.ctx;
     if (!S.decl) return 0;
     Sh* vs = S.vs, *ps = S.ps;
-    int ffp = 0, ffp_ps = 0;
+    int ffp = 0, ffp_ps = 0, ffp_vs = 0;
     if (!vs && !ps) {
-        if (!ffp_shaders(S.decl, &vs, &ps)) return 0;
+        if (!ffp_shaders(S.decl, &vs, &ps, 0)) return 0;
         ffp = 1;
+        update_ffp();
+    } else if (!vs) {
+        /* a game pixel shader (ps 1.x in D3D8 games) after the fixed-function vertex stage */
+        Sh* unused = NULL;
+        if (!ffp_shaders(S.decl, &vs, &unused, 1)) return 0;
+        ffp_vs = 1;
         update_ffp();
     } else if (vs && !ps) {
         /* a vertex shader feeding the fixed-function texture stages (D3D8/D3D9 games do this, UE2 for most of its
@@ -1431,10 +1444,6 @@ static int draw_setup(uint32_t* instances)
         if (!ffp_ps_for(vs, &ps)) return 0;
         ffp_ps = 1;
         update_ffp();
-    } else if (!vs) {
-        static int said;
-        if (said++ < 4) host_log("[d3d9] draw skipped: a pixel shader without a vertex shader is not supported here");
-        return 0;
     }
     if (!bind_targets(x)) return 0;
     bind_viewport(x);
@@ -1474,7 +1483,7 @@ static int draw_setup(uint32_t* instances)
     x->layout = decl_layout(S.decl, vs, inst, &um, &sm);
     x->sh[SH_VS] = vs_variant(vs, um, sm);
     x->sh[SH_PS] = ps->base;
-    x->cb[SH_VS][0] = ffp ? S.fvcb_r : S.vcb_r;
+    x->cb[SH_VS][0] = ffp || ffp_vs ? S.fvcb_r : S.vcb_r;
     x->cb[SH_PS][0] = ffp || ffp_ps ? S.fpcb_r : S.pcb_r;
     for (int i = 0; i < 16; i++) {
         D9* b = D(S.vb[i]);
@@ -1487,7 +1496,7 @@ static int draw_setup(uint32_t* instances)
     x->ib_format = ib && ib->fmt == 102 ? 42 : 57;
     x->ib_offset = 0;
     upload_constants();
-    if ((ffp || ffp_ps) && gpu->res_upload) {
+    if ((ffp || ffp_ps || ffp_vs) && gpu->res_upload) {
         /* the null renderer (native test builds) has no uploads */
         if (S.fvcb_dirty) { gpu->res_upload(S.fvcb_r, 0, NULL, S.fvcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fvcb_dirty = 0; }
         if (S.fpcb_dirty) { gpu->res_upload(S.fpcb_r, 0, NULL, S.fpcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fpcb_dirty = 0; }
@@ -1593,6 +1602,31 @@ static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t ba
             m += snprintf(dl + m, sizeof dl - m, " %u:%u/%u@%u", S.decl->e[i].usage, S.decl->e[i].index, S.decl->e[i].type, S.decl->e[i].offset);
         host_log("[d3d9t]   ffp decl%s stride %u | vp %d %d %u %u %g-%g | tss0 op %u a1 %u a2 %u", dl, S.vb_stride[0], (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3],
                  f32of(S.vp[4]), f32of(S.vp[5]), S.tss[0][1], S.tss[0][2], S.tss[0][3]);
+        /* the first three vertices the draw reads: the position as stored, and after world x view x projection */
+        int pe = -1;
+        for (uint32_t i = 0; S.decl && i < S.decl->n; i++) if (S.decl->e[i].usage == 0 || S.decl->e[i].usage == 9) { pe = (int)i; break; }
+        D9* ibp = D(S.ib);
+        if (pe >= 0) {
+            uint32_t st = S.decl->e[pe].stream & 15;
+            D9* vbp = D(S.vb[st]);
+            for (int k = 0; k < 3 && vbp; k++) {
+                int64_t vi = (int64_t)first + k;
+                if (indexed && ibp) {
+                    uint64_t im = lock_mem(ibp);
+                    vi = ibp->fmt == 102 ? (int64_t)LD32(im + 4ull * (first + k)) : (int64_t)LD16(im + 2ull * (first + k));
+                }
+                vi += base;
+                uint64_t a = lock_mem(vbp) + S.vb_off[st] + (uint64_t)vi * S.vb_stride[st] + S.decl->e[pe].offset;
+                float p[4] = { f32of(LD32(a)), f32of(LD32(a + 4)), f32of(LD32(a + 8)), 1.0f };
+                float q[4] = { 0 }, r2[4] = { 0 }, o[4] = { 0 };
+                const float* W = S.xf[256]; const float* Vw = S.xf[2]; const float* P = S.xf[3];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) q[j] += p[m] * W[4 * m + j];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) r2[j] += q[m] * Vw[4 * m + j];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) o[j] += r2[m] * P[4 * m + j];
+                host_log("[d3d9t]   v%d idx %lld: %g %g %g -> clip %g %g %g %g (ndc %g %g)", k, (long long)vi, p[0], p[1], p[2], o[0], o[1], o[2], o[3],
+                         o[3] ? o[0] / o[3] : 0.0f, o[3] ? o[1] / o[3] : 0.0f);
+            }
+        }
         const int ids[3] = { 256, 2, 3 };
         const char* nm[3] = { "world", "view", "proj" };
         for (int k = 0; k < 3; k++) {
@@ -2186,10 +2220,11 @@ typedef struct { FfpState st; Sh *vs, *ps; } FfpEntry;
 static FfpEntry* ffp_cache;
 static int ffp_count, ffp_said;
 
-static int ffp_shaders(Decl* d, Sh** vs, Sh** ps)
+static int ffp_shaders(Decl* d, Sh** vs, Sh** ps, int for_ps)
 {
     FfpState f;
     ffp_state_from(&f, d);
+    f.shader_ps = for_ps;
     if (!ffp_cache) ffp_cache = calloc(FFP_CACHE, sizeof *ffp_cache);
     if (!ffp_cache) return 0;
     FfpState key = f;
