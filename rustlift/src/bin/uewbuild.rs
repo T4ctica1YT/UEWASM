@@ -352,7 +352,7 @@ fn compile(j: &Value) {
     let rt_web = runtime.join("web");
     let mut exports = vec!["_main", "_uew_ctx_start", "_uew_threads"];
     if debug_panel {
-        exports.extend(["_uew_set_trace", "_uew_set_speed", "_uew_ue_console", "_uew_d3d9_trace"]);
+        exports.extend(["_uew_set_trace", "_uew_set_speed", "_uew_ue_console", "_uew_d3d9_trace", "_uew_d3d9_draw_limit"]);
     }
     let mut link: Vec<String> = vec![if flag(j, "wasm_opt") { opt.clone() } else { "-O1".into() }];
     if lto {

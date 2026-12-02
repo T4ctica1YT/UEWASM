@@ -343,10 +343,22 @@ static void vs_texcoord(TB* b, const FfpState* f, const FF* ff, int i, int slot)
         if (stage_tc(f, s, &gi) == i) { stage = s; gen = gi; }
     }
     if (gen == 0) {
-        if (ff->tc[i] >= 0) op2(b, F_MOV, D_OUT(slot, MASK_ALL), S_IN(ff->tc[i]));
-        else op2(b, F_MOV, D_OUT(slot, MASK_ALL), S_CX(L_ZERO));
-        return;
-    }
+        uint32_t tt0 = stage >= 0 ? f->tss[stage][24] : 0;
+        if (ff->tc[i] < 0 || !(tt0 & 0xFF)) {
+            if (ff->tc[i] >= 0) op2(b, F_MOV, D_OUT(slot, MASK_ALL), S_IN(ff->tc[i]));
+            else op2(b, F_MOV, D_OUT(slot, MASK_ALL), S_CX(L_ZERO));
+            return;
+        }
+        /* a texture transform on the vertex's own coordinates: D3D extends an n-component coordinate with a 1 and then
+           zeros, so (u, v) is multiplied as (u, v, 1, 0) and a 2D translation sits in the matrix's third row */
+        static const uint8_t COMPS[17] = { 1, 2, 3, 4, 4, 4, 2, 4, 4, 2, 4, 2, 4, 3, 3, 2, 4 };
+        uint8_t ty = f->e[ff->tc[i]].type;
+        int n = ty < 17 ? COMPS[ty] : 4;
+        op2(b, F_MOV, D_T(4, MASK_ALL), S_IN(ff->tc[i]));
+        if (n == 1) { op2(b, F_MOV, D_T(4, MASK_Y), S_CX(L_ONE)); op2(b, F_MOV, D_T(4, MASK_Z), S_CX(L_ZERO)); op2(b, F_MOV, D_T(4, MASK_W), S_CX(L_ZERO)); }
+        else if (n == 2) { op2(b, F_MOV, D_T(4, MASK_Z), S_CX(L_ONE)); op2(b, F_MOV, D_T(4, MASK_W), S_CX(L_ZERO)); }
+        else if (n == 3) op2(b, F_MOV, D_T(4, MASK_W), S_CX(L_ONE));
+    } else
     if (gen >= 3) {
         /* reflection: camera-space position in r5, camera-space normal in r4 */
         op3(b, F_DP4, D_T(5, MASK_X), S_T(0), S_CONST(FFP_VS_VIEW));

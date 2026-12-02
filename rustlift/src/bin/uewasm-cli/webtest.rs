@@ -26,7 +26,17 @@ const PROBE: &str = r#"
 
 const FATAL: &[&str] = &["abort(", "out of memory", "runtimeerror", "uncaught", "failed to compile", "webgl context lost", "exception thrown"];
 
-pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &str, press: &str, init: &str) -> Res<Value> {
+pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &str, press: &str, init: &str, capture: &str) -> Res<Value> {
+    // --capture-draws A-B[:step]
+    let mut steps: Vec<i64> = vec![];
+    if !capture.is_empty() {
+        let (range, step) = capture.split_once(':').unwrap_or((capture, "1"));
+        let (a, b) = range.split_once('-').ok_or(format!("--capture-draws: {capture} is not A-B[:step]"))?;
+        let (a, b, s): (i64, i64, i64) = (a.trim().parse().map_err(|_| "--capture-draws: bad start")?, b.trim().parse().map_err(|_| "--capture-draws: bad end")?,
+                                          step.trim().parse().map_err(|_| "--capture-draws: bad step")?);
+        let mut n = a;
+        while n <= b && s > 0 { steps.push(n); n += s; }
+    }
     let mut keys = vec![];
     for p in press.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (t, k) = p.split_once(':').ok_or(format!("--press: {p} is not seconds:key"))?;
@@ -78,6 +88,25 @@ pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &st
             if let Some(bad) = page.console.iter().chain(page.errors.iter()).find(|l| FATAL.iter().any(|k| l.to_lowercase().contains(k))) {
                 fatal = Some(bad.clone());
                 break;
+            }
+        }
+        if !steps.is_empty() {
+            let rd = report_dir.ok_or("--capture-draws needs --report")?;
+            std::fs::create_dir_all(rd).map_err(|e| e.to_string())?;
+            let ok = page.eval_for(&mut b, "!!(window.Module && Module._uew_d3d9_draw_limit)", Duration::from_secs(15)).unwrap_or(json!(false));
+            if ok.as_bool() != Some(true) {
+                println!("--capture-draws: this build has no Module._uew_d3d9_draw_limit (built without the debug panel?)");
+            } else {
+                for n in &steps {
+                    let _ = page.eval_for(&mut b, &format!("Module._uew_d3d9_draw_limit({n})"), Duration::from_secs(15));
+                    page.wait(&mut b, Duration::from_millis(500))?;
+                    if let Ok(s) = page.screenshot(&mut b) {
+                        std::fs::write(rd.join(format!("draws-{n:04}.png")), s).map_err(|e| e.to_string())?;
+                    }
+                }
+                let _ = page.eval_for(&mut b, "Module._uew_d3d9_draw_limit(-1)", Duration::from_secs(15));
+                page.wait(&mut b, Duration::from_millis(500))?;
+                println!("captured {} draw-limited screenshots in {}", steps.len(), rd.display());
             }
         }
         let state = page.eval_for(&mut b, "window.__uewasm || {}", Duration::from_secs(30)).unwrap_or(json!({}));

@@ -522,6 +522,37 @@ static HRESULT draw_bump(Obj8* dev, Obj8* tex)
     return result;
 }
 
+/* the fixed-function transform with real matrices (the other draws use identities): a blue quad 0.1 wide around
+   (0.05, 0, 1), world = a 90-degree turn about z then (0.6, 0.9, 0), view = (0, 0, 1) further away, projection
+   w = z. Row vectors, as in D3D: the centre goes to (0.6, 0.95, 1), then (0.6, 0.95, 2), then ndc (0.3, 0.475),
+   pixel (416, 95) */
+struct XfVertex8 { float x, y, z; DWORD c; };
+static HRESULT draw_transformed(Obj8* dev)
+{
+    Matrix8 world = {}, view = {}, proj = {}, ident = {};
+    world.m[0][1] = 1.0f; world.m[1][0] = -1.0f; world.m[2][2] = 1.0f; world.m[3][0] = 0.6f; world.m[3][1] = 0.9f; world.m[3][3] = 1.0f;
+    view.m[0][0] = view.m[1][1] = view.m[2][2] = view.m[3][3] = 1.0f; view.m[3][2] = 1.0f;
+    proj.m[0][0] = proj.m[1][1] = 1.0f; proj.m[2][2] = 0.5f; proj.m[2][3] = 1.0f;
+    ident.m[0][0] = ident.m[1][1] = ident.m[2][2] = ident.m[3][3] = 1.0f;
+    const DWORD blue = 0xFF0000FF;
+    XfVertex8 q[6] = {
+        { 0.0f, -0.05f, 1.0f, blue }, { 0.1f, -0.05f, 1.0f, blue }, { 0.0f, 0.05f, 1.0f, blue },
+        { 0.1f, -0.05f, 1.0f, blue }, { 0.1f, 0.05f, 1.0f, blue }, { 0.0f, 0.05f, 1.0f, blue },
+    };
+    set_transform(dev, D3DTS_WORLD, &world);
+    set_transform(dev, D3DTS_VIEW, &view);
+    set_transform(dev, D3DTS_PROJECTION, &proj);
+    set_vs(dev, 0x2 | D3DFVF_DIFFUSE);
+    set_texture(dev, NULL);
+    set_tss(dev, D3DTSS_COLOROP, 3 /* SELECTARG2 */);
+    set_tss(dev, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    HRESULT hr = draw_up(dev, D3DPT_TRIANGLELIST, 2, q, sizeof(XfVertex8));
+    set_transform(dev, D3DTS_WORLD, &ident);
+    set_transform(dev, D3DTS_VIEW, &ident);
+    set_transform(dev, D3DTS_PROJECTION, &ident);
+    return hr;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -690,7 +721,9 @@ int main()
     HRESULT vh = draw_vs_program(dev);
     HRESULT psh = draw_ps_programs(dev, tex);
     HRESULT bh = draw_bump(dev, tex);
+    HRESULT xh = draw_transformed(dev);
     end_scene(dev);
+    printf("transformed draw %s\n", SUCCEEDED(xh) ? "ok" : "failed");
     printf("bump draws %s\n", SUCCEEDED(bh) ? "ok" : "failed");
     printf("pixel shader draws %s\n", SUCCEEDED(psh) ? "ok" : "failed");
     printf("program draw %s\n", SUCCEEDED(vh) ? "ok" : "failed");

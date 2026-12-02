@@ -448,6 +448,14 @@ static void mat_inv_transpose(const float* m, float* out)
     out[8] = (b * f - c * e) * id; out[9] = (c * d - a * f) * id; out[10] = (a * e - b * d) * id;
 }
 
+/* D3D matrices act on row vectors (p' = p M); the generated shaders take one output component per constant register
+   (dp4 / m4x3), so a matrix goes up as its first n columns */
+static void put_cols(float* dst, const float* m, int n)
+{
+    for (int k = 0; k < n; k++)
+        for (int j = 0; j < 4; j++) dst[4 * k + j] = m[4 * j + k];
+}
+
 /* the constants the generated fixed-function shaders read (see d3d9_ffp.h) */
 static void update_ffp(void)
 {
@@ -460,18 +468,25 @@ static void update_ffp(void)
     v[4 * D3D9_CB_EXTRA + 1] = S.vp[3] ? 1.0f / (float)S.vp[3] : 0.0f;
     mat_mul(S.xf[2], S.xf[3], vp);
     mat_mul(S.xf[256], vp, mvp);
-    memcpy(v + 4 * FFP_VS_VIEWPROJ, vp, 64);
-    memcpy(v + 4 * FFP_VS_MVP, mvp, 64);
-    for (int k = 0; k < 3; k++) memcpy(v + 4 * (FFP_VS_WORLD + k), S.xf[256] + 4 * k, 16);
-    for (int k = 0; k < 3; k++) memcpy(v + 4 * (FFP_VS_VIEW + k), S.xf[2] + 4 * k, 16);
+    put_cols(v + 4 * FFP_VS_VIEWPROJ, vp, 4);
+    put_cols(v + 4 * FFP_VS_MVP, mvp, 4);
+    put_cols(v + 4 * FFP_VS_WORLD, S.xf[256], 3);
+    put_cols(v + 4 * FFP_VS_VIEW, S.xf[2], 3);
+    /* normals: n' = n (W^-1)^T, so the shader's dp3 rows are the rows of W^-1, the columns of its transpose */
     mat_inv_transpose(S.xf[256], it);
-    for (int k = 0; k < 3; k++) memcpy(v + 4 * (FFP_VS_WORLD_IT + k), it + 4 * k, 12);
-    /* the camera in world space: the view matrix is orthonormal, so its rotation transposed undoes it */
+    for (int k = 0; k < 3; k++) {
+        for (int j = 0; j < 3; j++) v[4 * (FFP_VS_WORLD_IT + k) + j] = it[4 * j + k];
+        v[4 * (FFP_VS_WORLD_IT + k) + 3] = 0.0f;
+    }
+    /* texture transforms (D3DTS_TEXTURE0-7) */
+    for (int i = 0; i < 8; i++) put_cols(v + 4 * (FFP_VS_TEXMAT + 4 * i), S.xf[16 + i], 4);
+    /* the camera in world space: view = [R 0; t 1] with R orthonormal, so the eye is -t R^T; it looks along R's third
+       column, and the non-local viewer direction points back along it */
     const float* V = S.xf[2];
-    for (int j = 0; j < 3; j++) v[4 * FFP_VS_EYE + j] = -(V[12] * V[j] + V[13] * V[4 + j] + V[14] * V[8 + j]);
+    for (int j = 0; j < 3; j++) v[4 * FFP_VS_EYE + j] = -(V[12] * V[4 * j] + V[13] * V[4 * j + 1] + V[14] * V[4 * j + 2]);
     v[4 * FFP_VS_EYE + 3] = 0.0f;
-    v[4 * FFP_VS_VIEW_FWD + 0] = -V[8];
-    v[4 * FFP_VS_VIEW_FWD + 1] = -V[9];
+    v[4 * FFP_VS_VIEW_FWD + 0] = -V[2];
+    v[4 * FFP_VS_VIEW_FWD + 1] = -V[6];
     v[4 * FFP_VS_VIEW_FWD + 2] = -V[10];
     v[4 * FFP_VS_VIEW_FWD + 3] = 0.0f;
     /* material: diffuse rgb and power, ambient rgb with the diffuse alpha, specular and emissive */
@@ -518,8 +533,7 @@ static void update_ffp(void)
         c[24] = L->falloff;
     }
     /* the vertex-blending palette: world matrices 0-95, three rows each */
-    for (int i = 0; i < FFP_VS_PALETTE_MATRICES; i++)
-        for (int k = 0; k < 3; k++) memcpy(v + 4 * (FFP_VS_PALETTE + 3 * i + k), S.xf[256 + i] + 4 * k, 16);
+    for (int i = 0; i < FFP_VS_PALETTE_MATRICES; i++) put_cols(v + 4 * (FFP_VS_PALETTE + 3 * i), S.xf[256 + i], 3);
     /* screen-space transform for XYZRHW vertices (c254-c255): pixels to clip space within the viewport (X, Y, Width
        and Height are integers in D3DVIEWPORT9, MinZ/MaxZ floats), and screen z back to the 0-1 range the viewport's
        MinZ-MaxZ mapping then turns into the same depth */
@@ -1555,6 +1569,14 @@ __attribute__((used, visibility("default")))
 #endif
 void uew_d3d9_trace(void) { trace_want = (int)S.frames + 1; }
 
+/* Module._uew_d3d9_draw_limit(n): every frame draws only its first n draws (n < 0: all). `uewasm-cli test
+   --capture-draws` steps n and screenshots each, so the first picture that goes wrong names the draw */
+static int draw_limit = -1, draws_in_frame;
+#if defined(__EMSCRIPTEN__) && defined(UEW_DEBUG_TOOLS)
+__attribute__((used, visibility("default")))
+#endif
+void uew_d3d9_draw_limit(int n) { draw_limit = n; }
+
 static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base, int indexed)
 {
     if (trace_want < 0) trace_want = host_query_int("d3d9trace");
@@ -1600,8 +1622,10 @@ static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t ba
         int m = 0;
         for (uint32_t i = 0; S.decl && i < S.decl->n && m < 200; i++)
             m += snprintf(dl + m, sizeof dl - m, " %u:%u/%u@%u", S.decl->e[i].usage, S.decl->e[i].index, S.decl->e[i].type, S.decl->e[i].offset);
-        host_log("[d3d9t]   ffp decl%s stride %u | vp %d %d %u %u %g-%g | tss0 op %u a1 %u a2 %u", dl, S.vb_stride[0], (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3],
-                 f32of(S.vp[4]), f32of(S.vp[5]), S.tss[0][1], S.tss[0][2], S.tss[0][3]);
+        host_log("[d3d9t]   ffp decl%s stride %u | vp %d %d %u %u %g-%g | tss0 op %u a1 %u a2 %u alpha op %u a1 %u a2 %u | tss1 op %u a1 %u a2 %u alpha op %u "
+                 "| alphatest %u func %u ref %u | tfactor %08x", dl, S.vb_stride[0], (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3],
+                 f32of(S.vp[4]), f32of(S.vp[5]), S.tss[0][1], S.tss[0][2], S.tss[0][3], S.tss[0][4], S.tss[0][5], S.tss[0][6],
+                 S.tss[1][1], S.tss[1][2], S.tss[1][3], S.tss[1][4], S.rs[15], S.rs[25], S.rs[24], S.rs[60]);
         /* the first three vertices the draw reads: the position as stored, and after world x view x projection */
         int pe = -1;
         for (uint32_t i = 0; S.decl && i < S.decl->n; i++) if (S.decl->e[i].usage == 0 || S.decl->e[i].usage == 9) { pe = (int)i; break; }
@@ -1645,6 +1669,7 @@ static void do_draw(uint32_t type, uint32_t count, uint32_t first, int32_t base,
         if (said++ < 4) host_log("[d3d9] point-list draw with a vertex or pixel shader skipped: only fixed-function points are expanded");
         return;
     }
+    if (draw_limit >= 0 && draws_in_frame++ >= draw_limit) return;
     trace_draw(type, count, first, base, indexed);
     S.ctx.topology = type >= 1 && type <= 5 ? type : 4;
     if (gpu->draw && count) gpu->draw(&S.ctx, count, first, base, instances, 0, indexed);
@@ -2552,6 +2577,14 @@ static void dev_present(CPU* c)
     if (gpu->present) gpu->present(bb ? bb->r : NULL, S.bb_w, S.bb_h);
     reap();
     S.frames++;
+    draws_in_frame = 0;
+    /* capture mode: the back buffer starts each frame magenta (colour only: depth stays as the game leaves it), so a
+       draw-limited frame shows exactly what its first draws wrote */
+    if (draw_limit >= 0 && bb && gpu->clear_rtv) {
+        GpuView* v = surf_rtv(bb, 0);
+        float mg[4] = { 1.0f, 0.0f, 1.0f, 1.0f };
+        if (v) gpu->clear_rtv(v, mg);
+    }
     sched_frame_report();
     sched_wait_frame(c);
     RET(D3D_OK);
@@ -2800,6 +2833,9 @@ static void dev_clear(CPU* c)
     argb((uint32_t)ARG(5), col);
     D9* t = D(S.rt[0]);
     D9* ds = D(S.ds);
+    if (trace_want > 0 && S.frames == (uint32_t)trace_want)
+        host_log("[d3d9t] clear flags %u rects %u colour %08x z %g stencil %u rt %llx ds %llx vp %d %d %u %u", flags, n, (unsigned)ARG(5), z, stencil,
+                 (unsigned long long)S.rt[0], (unsigned long long)S.ds, (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3]);
     if (!t) t = ds;
     if (!t) { RET(D3D_OK); return; }
     uint32_t tw = t->w, th = t->h;

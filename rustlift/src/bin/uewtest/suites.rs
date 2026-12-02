@@ -517,6 +517,10 @@ pub fn gfx(args: &[String]) -> bool {
         let beml = px(440, 310);
         println!("texbeml pixel {beml:?} (expect about (128, 128, 128): the bump luminance scale reaches the shader)");
         ok &= near(beml, if gamma { (32, 32, 32) } else { (128, 128, 128) }, if gamma { 12 } else { 24 });
+        // the fixed-function transform with real world, view and projection matrices (row vectors, as in D3D)
+        let xf = px(416, 95);
+        println!("transformed pixel {xf:?} (expect about (0, 0, 255): world x view x projection applied as D3D does)");
+        ok &= near(xf, if gamma { (0, 0, 63) } else { (0, 0, 255) }, if gamma { 12 } else { 40 });
         let bem = px(560, 310);
         println!("bem pixel {bem:?} (expect about (128, 128, 0): the bump matrix reaches the shader)");
         ok &= near(bem, if gamma { (32, 32, 0) } else { (128, 128, 0) }, if gamma { 12 } else { 24 });

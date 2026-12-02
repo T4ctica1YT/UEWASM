@@ -88,6 +88,10 @@ enum Cmd {
         /// JavaScript run in the page before it loads (seed storage, stub an API)
         #[arg(long, default_value = "")]
         init: String,
+        /// D3D8/D3D9 games, at the end of the run: screenshot the frame with only its first N draws for each N in
+        /// "A-B" or "A-B:step" (draws-N.png in the report folder), to find the draw that goes wrong
+        #[arg(long, default_value = "")]
+        capture_draws: String,
     },
     /// check the toolchain
     Doctor {
@@ -574,8 +578,8 @@ fn main() {
             }
             run_child(c)
         }
-        Cmd::Test { build, seconds, report, query, press, init } => {
-            let r = webtest::run(&build, seconds, report.as_deref(), &query, &press, &init).unwrap_or_else(|e| die(e));
+        Cmd::Test { build, seconds, report, query, press, init, capture_draws } => {
+            let r = webtest::run(&build, seconds, report.as_deref(), &query, &press, &init, &capture_draws).unwrap_or_else(|e| die(e));
             println!("{}", webtest::summary(&r));
             std::process::exit(if r["passed"].as_bool() == Some(true) { 0 } else { 1 });
         }
