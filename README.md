@@ -134,9 +134,10 @@ Here are the games used for Testing and some screenshots of the tool working
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
 
 Unreal Engine 2 is not in this table yet: the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
-fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
-sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, but have not been
-verified against a retail build. See
+fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, every texture-stage operation
+(bump-environment mapping, `DOTPRODUCT3` and the temporary result register included), cube and volume textures, point
+sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, plus vertex and pixel
+shaders 1.x. A retail 32-bit UE2 build renders its front-end menu correctly; gameplay has not been verified yet. See
 [Unreal Engine 2 games](#unreal-engine-2-games).
 
  <td align="center">

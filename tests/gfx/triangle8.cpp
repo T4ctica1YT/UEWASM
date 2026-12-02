@@ -588,6 +588,75 @@ static HRESULT draw_alpha_modulate(Obj8* dev)
     return hr;
 }
 
+/* fixed-function stage ops UE2 renderers use: DOTPRODUCT3 of the texture factor and the diffuse colour, both
+   (192, 128, 128), is 4 (0.253^2 + ~0 + ~0) = grey ~65 at (30, 250); and BUMPENVMAP: a V8U8 bump texture with
+   du = 0.5 moves stage 1's lookup from the red left half of its texture to the green right half, at (620, 220) */
+typedef HRESULT (D8API *PFN_CREATE_TEX)(Obj8*, UINT, UINT, UINT, DWORD, DWORD, DWORD, Obj8**);
+static HRESULT draw_stage_ops(Obj8* dev)
+{
+    typedef HRESULT (D8API *PFN_TSS)(Obj8*, DWORD, DWORD, DWORD);
+    PFN_TSS tss = (PFN_TSS)dev->vtbl[63];
+    set_texture(dev, NULL);
+    set_rs(dev, 60 /* TEXTUREFACTOR */, 0xFFC08080);
+    tss(dev, 0, D3DTSS_COLOROP, 24 /* DOTPRODUCT3 */);
+    tss(dev, 0, D3DTSS_COLORARG1, 3 /* TFACTOR */);
+    tss(dev, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    PsVertex8 d3[6] = {
+        { 15, 235, 0.5f, 1.0f, 0xFFC08080, 0, 0 }, { 45, 235, 0.5f, 1.0f, 0xFFC08080, 1, 0 }, { 15, 265, 0.5f, 1.0f, 0xFFC08080, 0, 1 },
+        { 45, 235, 0.5f, 1.0f, 0xFFC08080, 1, 0 }, { 45, 265, 0.5f, 1.0f, 0xFFC08080, 1, 1 }, { 15, 265, 0.5f, 1.0f, 0xFFC08080, 0, 1 },
+    };
+    set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | 0x100);
+    HRESULT result = draw_up(dev, D3DPT_TRIANGLELIST, 2, d3, sizeof(PsVertex8));
+    Obj8* bump = NULL;
+    Obj8* rg = NULL;
+    HRESULT hr = ((PFN_CREATE_TEX)dev->vtbl[20])(dev, 2, 2, 1, 0, 60 /* V8U8 */, D3DPOOL_MANAGED, &bump);
+    if (SUCCEEDED(hr)) hr = ((PFN_CREATE_TEX)dev->vtbl[20])(dev, 2, 2, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &rg);
+    printf("bump textures %s\n", SUCCEEDED(hr) ? "ok" : "failed");
+    if (SUCCEEDED(hr)) {
+        LockedRect8 lr = {};
+        if (SUCCEEDED(lock_rect(bump, &lr))) {
+            for (int y = 0; y < 2; y++)
+                for (int x = 0; x < 2; x++) *(WORD*)((BYTE*)lr.pBits + y * lr.Pitch + x * 2) = 0x0040;   /* V 0, U 64 */
+            unlock_rect(bump);
+        }
+        if (SUCCEEDED(lock_rect(rg, &lr))) {
+            for (int y = 0; y < 2; y++)
+                for (int x = 0; x < 2; x++) *(DWORD*)((BYTE*)lr.pBits + y * lr.Pitch + x * 4) = x ? 0xFF00FF00 : 0xFFFF0000;
+            unlock_rect(rg);
+        }
+        ((PFN_SET_TEXTURE)dev->vtbl[61])(dev, 0, bump);
+        ((PFN_SET_TEXTURE)dev->vtbl[61])(dev, 1, rg);
+        tss(dev, 0, D3DTSS_COLOROP, 22 /* BUMPENVMAP */);
+        tss(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        tss(dev, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        tss(dev, 0, 7, fbits(1.0f)); tss(dev, 0, 8, fbits(0.0f)); tss(dev, 0, 9, fbits(0.0f)); tss(dev, 0, 10, fbits(1.0f));
+        tss(dev, 1, D3DTSS_COLOROP, 2 /* SELECTARG1 */);
+        tss(dev, 1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+        tss(dev, 1, 11 /* TEXCOORDINDEX */, 1);
+        tss(dev, 1, D3DTSS_MAGFILTER, D3DTEXF_POINT);
+        tss(dev, 1, D3DTSS_MINFILTER, D3DTEXF_POINT);
+        tss(dev, 1, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+        tss(dev, 1, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+        BumpVertex8 q[6] = {
+            { 600, 200, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f }, { 640, 200, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f },
+            { 600, 240, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f }, { 640, 200, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f },
+            { 640, 240, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f }, { 600, 240, 0.5f, 1.0f, 0xFFFFFFFF, 0.25f, 0.25f, 0.25f, 0.25f },
+        };
+        set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | 0x200);
+        hr = draw_up(dev, D3DPT_TRIANGLELIST, 2, q, sizeof(BumpVertex8));
+        if (FAILED(hr)) result = hr;
+        tss(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        tss(dev, 1, 11, 1);
+        ((PFN_SET_TEXTURE)dev->vtbl[61])(dev, 1, NULL);
+    }
+    if (bump) release(bump);
+    if (rg) release(rg);
+    tss(dev, 0, D3DTSS_COLOROP, 3 /* SELECTARG2 */);
+    tss(dev, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    set_texture(dev, NULL);
+    return result;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -758,7 +827,9 @@ int main()
     HRESULT bh = draw_bump(dev, tex);
     HRESULT xh = draw_transformed(dev);
     HRESULT ah = draw_alpha_modulate(dev);
+    HRESULT oh = draw_stage_ops(dev);
     end_scene(dev);
+    printf("stage op draws %s\n", SUCCEEDED(oh) ? "ok" : "failed");
     printf("alpha modulate draw %s\n", SUCCEEDED(ah) ? "ok" : "failed");
     printf("transformed draw %s\n", SUCCEEDED(xh) ? "ok" : "failed");
     printf("bump draws %s\n", SUCCEEDED(bh) ? "ok" : "failed");

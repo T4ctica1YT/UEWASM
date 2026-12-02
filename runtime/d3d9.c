@@ -549,6 +549,11 @@ static void update_ffp(void)
     v[4 * FFP_VS_SCREEN + 6] = -z0 / (z1 - z0); v[4 * FFP_VS_SCREEN + 7] = 1.0f;
     /* pixel shader: stage constants, material, fog colour, alpha test and texture factor */
     for (int s = 0; s < 8; s++) argb(S.tss[s][32], p + 4 * (FFP_PS_STAGE + s));
+    for (int s = 0; s < 8; s++) {
+        float* bm = p + 4 * (FFP_PS_BUMP + 2 * s);
+        for (int k = 0; k < 4; k++) bm[k] = f32of(S.tss[s][7 + k]);
+        bm[4] = f32of(S.tss[s][22]); bm[5] = f32of(S.tss[s][23]); bm[6] = bm[7] = 0.0f;
+    }
     memcpy(p + 4 * FFP_PS_MATERIAL, S.material, 16);
     argb(S.rs[34], p + 4 * FFP_PS_FOG);
     p[4 * FFP_PS_FOG + 3] = S.rs[28] ? 1.0f : 0.0f;
@@ -2231,8 +2236,18 @@ static void ffp_state_from(FfpState* f, Decl* d)
 }
 
 /* the generated code depends on the shape of the light or clip-plane state, never on the values: those are constants */
+/* stage states read as constants (bump matrix and luminance, CONSTANT), not code: left out of shader cache keys */
+static void tss_key(uint32_t tss[FFP_MAX_STAGES][33])
+{
+    for (int s = 0; s < FFP_MAX_STAGES; s++) {
+        for (int k = 7; k <= 10; k++) tss[s][k] = 0;
+        tss[s][22] = tss[s][23] = tss[s][32] = 0;
+    }
+}
+
 static void ffp_key(FfpState* f)
 {
+    tss_key(f->tss);
     for (int i = 0; i < FFP_MAX_LIGHTS; i++) {
         int type = f->light[i].type;
         memset(&f->light[i], 0, sizeof f->light[i]);
@@ -2290,6 +2305,7 @@ static int ffp_ps_for(Sh* vs, Sh** ps)
     key.fog = f.fog ? 1 : 0;
     key.shader_vs = 1;
     key.shader_fog = vs->fogw == 2;
+    tss_key(key.tss);
     enum { N = 256 };
     static struct { FfpState st; Sh* ps; } *cache;
     static int count;

@@ -592,7 +592,24 @@ static void ps_color_op(TB* b, uint32_t op, int col0)
         op4(b, F_MAD, d, S_TX(6), S_T(5), S_T(4));
         break;
     }
-    case 24: op3(b, F_DP3, d, S_T(4), S_T(5)); break;
+    case 17: op2(b, F_MOV, d, S_T(4)); break;                            /* premodulate: the next stage modulates */
+    case 18: op4(b, F_MAD, d, S_TW(4), S_T(5), S_T(4)); break;          /* arg1 + arg1.a * arg2 */
+    case 19: op4(b, F_MAD, d, S_T(4), S_T(5), S_TW(4)); break;          /* arg1 * arg2 + arg1.a */
+    case 20: op3(b, F_SUB, D_T(10, MASK_X), S_CX(L_ONE), S_TW(4));     /* (1 - arg1.a) * arg2 + arg1 */
+             op4(b, F_MAD, d, S_TX(10), S_T(5), S_T(4)); break;
+    case 21: op3(b, F_SUB, D_T(10, MASK_XYZ), S_CX(L_ONE), S_T(4));    /* (1 - arg1) * arg2 + arg1.a */
+             op4(b, F_MAD, d, S_T(10), S_T(5), S_TW(4)); break;
+    case 22: case 23: break;                                            /* bump env map: perturbs the next stage */
+    case 24:                                                            /* 4 (arg1 - 0.5).(arg2 - 0.5), to rgb and a */
+        op3(b, F_SUB, D_T(6, MASK_XYZ), S_T(4), S_CX(L_HALF));
+        op3(b, F_SUB, D_T(10, MASK_XYZ), S_T(5), S_CX(L_HALF));
+        op3(b, F_DP3, D_T(6, MASK_X), S_T(6), S_T(10));
+        op3(b, F_ADD, D_T(6, MASK_X), S_TX(6), S_TX(6));
+        op3(b, F_ADD, D_T(6, MASK_X), S_TX(6), S_TX(6));
+        op3(b, F_MAX, D_T(6, MASK_X), S_TX(6), S_CX(L_ZERO));
+        op3(b, F_MIN, D_T(6, MASK_X), S_TX(6), S_CX(L_ONE));
+        op2(b, F_MOV, D_T(0, MASK_ALL), S_TX(6));
+        break;
     case 25: op4(b, F_MAD, d, S_T(5), S_T(3), S_T(4)); break;
     case 26: op4(b, F_LRP, d, S_T(3), S_T(4), S_T(5)); break;         /* arg0 * arg1 + (1 - arg0) * arg2 */
     default: op3(b, F_MUL, d, S_T(4), S_T(5)); break;
@@ -664,6 +681,7 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
     }
     op2(&b, F_MOV, D_T(0, MASK_ALL), ff.out_col0 >= 0 ? S_IN(ff.out_col0) : S_CONST(FFP_PS_MATERIAL));
     op2(&b, F_MOV, D_T(2, MASK_ALL), S_CX(L_ZERO));
+    int bump = 0;               /* the previous stage was BUMPENVMAP (1) or BUMPENVMAPLUMINANCE (2): r11 holds its offset */
     for (int s = 0; s < FFP_MAX_STAGES; s++) {
         uint32_t cop = f->tss[s][1];
         if (cop == 1) break;
@@ -671,11 +689,35 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
         int tc = stage_tc(f, s, &gen);
         if (tex_ok[s]) {
             uint32_t coord = ff.out_tc[tc] >= 0 ? S_IN(ff.out_tc[tc]) : S_CX(L_ZERO);
+            if (bump) {             /* the coordinates moved by the bump stage's (du, dv) through its matrix */
+                op2(&b, F_MOV, D_T(12, MASK_ALL), coord);
+                op3(&b, F_ADD, D_T(12, MASK_X | MASK_Y), S_T(12), S_T(11));
+                coord = S_T(12);
+            }
             tb_op(&b, 0x03000042);
             tb_op(&b, D_T(1, MASK_ALL));
             tb_op(&b, coord);
             tb_op(&b, 0xA0E40800u | (uint32_t)s);
+            if (bump == 2) op3(&b, F_MUL, D_T(1, MASK_XYZ), S_T(1), S_TZ(11));
         }
+        bump = 0;
+        if ((cop == 22 || cop == 23) && tex_ok[s]) {
+            /* r11.xy = du * (M00, M01) + dv * (M10, M11); r11.z = clamp(L * LSCALE + LOFFSET) for the luminance form */
+            op3(&b, F_MUL, D_T(11, MASK_X | MASK_Y), S_TX(1), S_CONST(FFP_PS_BUMP + 2 * s));
+            tb_op(&b, 0x04000000u | F_MAD);
+            tb_op(&b, D_T(11, MASK_X | MASK_Y));
+            tb_op(&b, S_TY(1));
+            tb_op(&b, 0xA0EE0000u | (uint32_t)(FFP_PS_BUMP + 2 * s));          /* the constant's .zw as .xy */
+            tb_op(&b, S_T(11));
+            if (cop == 23) {
+                op4(&b, F_MAD, D_T(11, MASK_Z), S_TZ(1), S_CX(FFP_PS_BUMP + 2 * s + 1), S_CY(FFP_PS_BUMP + 2 * s + 1));
+                op3(&b, F_MAX, D_T(11, MASK_Z), S_TZ(11), S_CX(L_ZERO));
+                op3(&b, F_MIN, D_T(11, MASK_Z), S_TZ(11), S_CX(L_ONE));
+            }
+            bump = cop == 23 ? 2 : 1;
+        }
+        int temp = (f->tss[s][28] & 0xF) == 5;    /* RESULTARG = TEMP: the stage writes r2, current stays */
+        if (temp) op2(&b, F_MOV, D_T(9, MASK_ALL), S_T(0));
         ps_arg(&b, f->tss[s][26], s, tex_ok[s], ff.out_col0, ff.out_col1, 3);     /* COLORARG0 */
         ps_arg(&b, f->tss[s][2], s, tex_ok[s], ff.out_col0, ff.out_col1, 4);
         ps_arg(&b, f->tss[s][3], s, tex_ok[s], ff.out_col0, ff.out_col1, 5);
@@ -685,8 +727,9 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
             ps_arg(&b, f->tss[s][5], s, tex_ok[s], ff.out_col0, ff.out_col1, 6);  /* ALPHAARG1 */
             ps_arg(&b, f->tss[s][6], s, tex_ok[s], ff.out_col0, ff.out_col1, 7);  /* ALPHAARG2 */
             ps_arg(&b, f->tss[s][27], s, tex_ok[s], ff.out_col0, ff.out_col1, 8); /* ALPHAARG0 */
-            ps_alpha_op(&b, aop, ff.out_col0);
+            if (cop != 24) ps_alpha_op(&b, aop, ff.out_col0);     /* DOTPRODUCT3 already set alpha */
         }
+        if (temp) { op2(&b, F_MOV, D_T(2, MASK_ALL), S_T(0)); op2(&b, F_MOV, D_T(0, MASK_ALL), S_T(9)); }
     }
     for (int i = 0; i < 6; i++) {
         if (!(f->clip_planes & (1 << i)) || ff.out_clip < 0) continue;

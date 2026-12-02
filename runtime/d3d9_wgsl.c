@@ -200,7 +200,7 @@ static void reg_expr(Tr* t, const Param* p, int off, char* b, size_t n)
             char x[4][48];
             for (int k = 0; k < 4; k++) lit(x[k], sizeof x[k], t->cval[num][k]);
             snprintf(b, n, "vec4<f32>(%s, %s, %s, %s)", x[0], x[1], x[2], x[3]);
-        } else snprintf(b, n, "cb0[%d]", num & 255);
+        } else snprintf(b, n, "cb0[%d]", num < D3D9_CB_VEC4S ? num : num & 255);   /* generated shaders read c288+ */
         return;
     case RT_ADDR:   /* = RT_TEXTURE */
         if (t->ps) snprintf(b, n, "tc[%d]", num & 7);

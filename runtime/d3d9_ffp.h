@@ -71,6 +71,7 @@ typedef struct {
 #define FFP_PS_MATERIAL 248
 #define FFP_PS_FOG 249
 #define FFP_PS_CLIP 250                 /* six user clip planes at c250-c255 */
+#define FFP_PS_BUMP 300                 /* stage s at 300+2s: BUMPENVMAT00/01/10/11, then LSCALE, LOFFSET (= D3D9_CB_BUMP) */
 
 /* build the pair for this draw; the caller frees both and owns the tokens until make_sh copied them */
 uint32_t* ffp_build_vs(const FfpState* f, uint32_t* bytes);

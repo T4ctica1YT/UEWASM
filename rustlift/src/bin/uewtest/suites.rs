@@ -525,6 +525,13 @@ pub fn gfx(args: &[String]) -> bool {
         let am = px(80, 200);
         println!("alpha modulate pixel {am:?} (expect about {want:?}: the texture's alpha reaches the alpha stage)");
         ok &= near(am, want, 12);
+        // fixed-function stage ops: DOTPRODUCT3 (signed, as D3D computes it) and BUMPENVMAP into the next stage
+        let dot = px(30, 250);
+        println!("dotproduct3 pixel {dot:?} (expect about (65, 65, 65): 4 (a - 0.5).(b - 0.5) of the texture factor and diffuse)");
+        ok &= near(dot, if gamma { (16, 16, 16) } else { (65, 65, 65) }, if gamma { 12 } else { 24 });
+        let env = px(620, 220);
+        println!("bumpenvmap pixel {env:?} (expect about (0, 255, 0): the bump offset moves the next stage's lookup)");
+        ok &= near(env, if gamma { (0, 63, 0) } else { (0, 255, 0) }, if gamma { 12 } else { 40 });
         let bem = px(560, 310);
         println!("bem pixel {bem:?} (expect about (128, 128, 0): the bump matrix reaches the shader)");
         ok &= near(bem, if gamma { (32, 32, 0) } else { (128, 128, 0) }, if gamma { 12 } else { 24 });
