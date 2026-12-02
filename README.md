@@ -132,9 +132,8 @@ Here are the games used for Testing and some screenshots of the tool working
 | Rocket League | ✅ Works (menus and offline matches, with readable UI text; needs about 7 GB of game memory, `--mem64`) | - | UE 3 (64-bit, D3D11) | PR 0.1.4 |
 | Meccha Chameleon | ✅ Works (menus, cloud save, hosting a lobby and playing in it; EOS and Steam stand-ins) | ~35 FPS | UE 5 | Unreleased (after 0.1.4) |
 | Dishonored | ➖ Reaches the title screen and main menu with keyboard input (`--threads real`, offline Steam); gameplay not reached yet | - | UE 3 (32-bit, D3D9) | PR 0.1.4 |
-| Shrek 2 | ➖ Boots through the engine, the Direct3D 8 renderer and the preamble level, and plays its intro movies, and reaches the front-end menu level; the menu's 3D scene draws wrongly | - | UE 2 (32-bit, D3D8) | Unreleased (after 0.1.4) |
 
-Shrek 2 is the first retail Unreal Engine 2 game run (see the table); beyond it, the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
+Unreal Engine 2 is not in this table yet: the 64-bit UT2004 D3D9 path and the 32-bit D3D8 path implement the
 fixed-function pipeline, lights, skinning, texture-coordinate generation/transforms, cube and volume textures, point
 sprites and point lists, clip planes, fog, state blocks, texture palettes and D3D8's `ZBIAS`, but have not been
 verified against a retail build. See
@@ -510,7 +509,7 @@ frame goes through the ramp as a 256-entry table in a final pass. As in D3D, a w
 applying it; `?gamma=1` in the page address applies it to a windowed game too. `GetGammaRamp` returns the ramp set, or
 the identity before one is.
 
-Getting a retail UE2 game (Shrek 2) running took several fixes that any game of its era benefits from:
+Running retail 32-bit UE2 builds took several fixes that any game of its era benefits from:
 
 - DLLs the exe does not import (UE2's drivers and package DLLs) start at their first `LoadLibrary`, as on Windows,
   instead of at process start. Their static constructors registered names before Core had initialised, and UE2

@@ -179,7 +179,7 @@ impl Program {
     }
 
     /// an address whose bytes are all zero is not code: a zero-filled area some games keep in an executable section
-    /// would otherwise decode as endless `add [eax], al` (Shrek 2's engine.dll has 360 KB of it, and a stray pointer
+    /// would otherwise decode as endless `add [eax], al` (a UE2 Engine.dll has 360 KB of it, and a stray pointer
     /// into it produced a 20 MB C function and a wasm function too big for the browser)
     pub fn empty_code(&self, a: u64) -> bool {
         let rva = a.wrapping_sub(self.m.base) as usize;

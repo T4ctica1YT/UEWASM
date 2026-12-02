@@ -503,6 +503,10 @@ pub fn gfx(args: &[String]) -> bool {
         let lit = px(80, 60);
         println!("lit point pixel {lit:?} (expect about (255, 0, 0): lit by the material's red diffuse)");
         ok &= near(lit, if gamma { (63, 0, 0) } else { (255, 0, 0) }, if gamma { 12 } else { 40 });
+        // a vs.1.1 program over two streams: red from stream 1 plus blue from a constant its declaration loads
+        let prog = px(80, 306);
+        println!("program pixel {prog:?} (expect about (255, 0, 255): declaration inputs and constants reach the shader)");
+        ok &= near(prog, if gamma { (63, 0, 63) } else { (255, 0, 255) }, if gamma { 12 } else { 40 });
     }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok

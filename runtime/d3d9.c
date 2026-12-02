@@ -298,6 +298,7 @@ typedef struct {
     GpuShader* base;
     VsVar* vars;
     uint8_t usage[16], index[16];
+    uint8_t fogw;                   /* vertex shaders: 0 not checked yet, 1 writes no fog value, 2 writes oFog */
 } Sh;
 
 typedef struct { uint64_t obj; uint32_t type; int issued; } Query;
@@ -1290,6 +1291,7 @@ static void make_backbuffer(void)
 static Sh* builtin_vs(int tex);
 static Sh* builtin_ps(int tex);
 static int ffp_shaders(Decl* d, Sh** vs, Sh** ps);
+static int ffp_ps_for(Sh* vs, Sh** ps);
 
 static GpuShader* vs_variant(Sh* vs, uint32_t um, uint32_t sm)
 {
@@ -1418,14 +1420,20 @@ static int draw_setup(uint32_t* instances)
     GpuCtx* x = &S.ctx;
     if (!S.decl) return 0;
     Sh* vs = S.vs, *ps = S.ps;
-    int ffp = 0;
+    int ffp = 0, ffp_ps = 0;
     if (!vs && !ps) {
         if (!ffp_shaders(S.decl, &vs, &ps)) return 0;
         ffp = 1;
         update_ffp();
-    } else if (!vs || !ps) {
+    } else if (vs && !ps) {
+        /* a vertex shader feeding the fixed-function texture stages (D3D8/D3D9 games do this, UE2 for most of its
+           world): a generated pixel shader reads the shader's outputs by semantic */
+        if (!ffp_ps_for(vs, &ps)) return 0;
+        ffp_ps = 1;
+        update_ffp();
+    } else if (!vs) {
         static int said;
-        if (said++ < 4) host_log("[d3d9] draw skipped: fixed-function and shader stages cannot be mixed here (vertex shader %s, pixel shader %s)", vs ? "set" : "none", ps ? "set" : "none");
+        if (said++ < 4) host_log("[d3d9] draw skipped: a pixel shader without a vertex shader is not supported here");
         return 0;
     }
     if (!bind_targets(x)) return 0;
@@ -1467,7 +1475,7 @@ static int draw_setup(uint32_t* instances)
     x->sh[SH_VS] = vs_variant(vs, um, sm);
     x->sh[SH_PS] = ps->base;
     x->cb[SH_VS][0] = ffp ? S.fvcb_r : S.vcb_r;
-    x->cb[SH_PS][0] = ffp ? S.fpcb_r : S.pcb_r;
+    x->cb[SH_PS][0] = ffp || ffp_ps ? S.fpcb_r : S.pcb_r;
     for (int i = 0; i < 16; i++) {
         D9* b = D(S.vb[i]);
         x->vb[i] = b ? b->r : NULL;
@@ -1479,7 +1487,7 @@ static int draw_setup(uint32_t* instances)
     x->ib_format = ib && ib->fmt == 102 ? 42 : 57;
     x->ib_offset = 0;
     upload_constants();
-    if (ffp && gpu->res_upload) {
+    if ((ffp || ffp_ps) && gpu->res_upload) {
         /* the null renderer (native test builds) has no uploads */
         if (S.fvcb_dirty) { gpu->res_upload(S.fvcb_r, 0, NULL, S.fvcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fvcb_dirty = 0; }
         if (S.fpcb_dirty) { gpu->res_upload(S.fpcb_r, 0, NULL, S.fpcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fpcb_dirty = 0; }
@@ -2207,6 +2215,38 @@ static int ffp_shaders(Decl* d, Sh** vs, Sh** ps)
         host_log("[d3d9] fixed-function pipeline: generated vertex/pixel shaders for %d texture stage(s)", ffp_texture_stages(&f));
     *vs = e->vs; *ps = e->ps;
     return 1;
+}
+
+/* the fixed-function pixel half for a game vertex shader, cached by the texture-stage and fog state it depends on */
+static int ffp_ps_for(Sh* vs, Sh** ps)
+{
+    if (!vs->fogw) vs->fogw = d3d9_vs_writes_fog(vs->code, vs->size) ? 2 : 1;
+    FfpState f;
+    ffp_state_from(&f, S.decl);
+    FfpState key;
+    memset(&key, 0, sizeof key);
+    memcpy(key.tss, f.tss, sizeof key.tss);
+    memcpy(key.texkind, f.texkind, sizeof key.texkind);
+    key.fog = f.fog ? 1 : 0;
+    key.shader_vs = 1;
+    key.shader_fog = vs->fogw == 2;
+    enum { N = 256 };
+    static struct { FfpState st; Sh* ps; } *cache;
+    static int count;
+    if (!cache) cache = calloc(N, sizeof *cache);
+    if (!cache) return 0;
+    for (int k = 0; k < count && k < N; k++)
+        if (!memcmp(&cache[k].st, &key, sizeof key)) { *ps = cache[k].ps; return *ps != NULL; }
+    int slot = count < N ? count++ : (count++ % N);
+    cache[slot].st = key;
+    uint32_t pb = 0;
+    uint32_t* pt = ffp_build_ps(&key, &pb);
+    cache[slot].ps = pt ? ffp_make(pt, pb, 1) : NULL;
+    free(pt);
+    static int said;
+    if (cache[slot].ps && !said++) host_log("[d3d9] vertex shader with fixed-function texture stages: generated pixel shader");
+    *ps = cache[slot].ps;
+    return *ps != NULL;
 }
 
 static struct { GpuRes *vb, *vcb, *pcb; uint64_t vcb_m, pcb_m; GpuLayout* layout; } B;
@@ -3306,7 +3346,10 @@ static void dev_get_stream(CPU* c)
 }
 static void dev_set_freq(CPU* c) { uint32_t i = (uint32_t)A2; if (i < 16) { REC(freq[i]); S.vb_freq[i] = (uint32_t)A3; } RET(D3D_OK); }
 static void dev_get_freq(CPU* c) { uint32_t i = (uint32_t)A2; if (A3) ST32(A3, i < 16 ? S.vb_freq[i] : 1); RET(D3D_OK); }
-static void dev_set_indices(CPU* c) { REC(ib); S.ib = A2; S.ib_base = (int32_t)A3; RET(D3D_OK); }
+/* D3D9's SetIndices has one argument (the next register is whatever the caller left there); D3D8's base vertex index
+   comes through d3d9_set_ib_base */
+static void dev_set_indices(CPU* c) { REC(ib); S.ib = A2; S.ib_base = 0; RET(D3D_OK); }
+void d3d9_set_ib_base(int32_t base) { S.ib_base = base; }
 static void dev_get_indices(CPU* c) { STP(A2, addref(S.ib)); RET(D3D_OK); }
 static void dev_invalid(CPU* c) { RET(D3DERR_INVALIDCALL); }
 
