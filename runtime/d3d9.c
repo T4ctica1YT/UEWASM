@@ -1602,6 +1602,31 @@ static void trace_draw(uint32_t type, uint32_t count, uint32_t first, int32_t ba
             m += snprintf(dl + m, sizeof dl - m, " %u:%u/%u@%u", S.decl->e[i].usage, S.decl->e[i].index, S.decl->e[i].type, S.decl->e[i].offset);
         host_log("[d3d9t]   ffp decl%s stride %u | vp %d %d %u %u %g-%g | tss0 op %u a1 %u a2 %u", dl, S.vb_stride[0], (int)S.vp[0], (int)S.vp[1], S.vp[2], S.vp[3],
                  f32of(S.vp[4]), f32of(S.vp[5]), S.tss[0][1], S.tss[0][2], S.tss[0][3]);
+        /* the first three vertices the draw reads: the position as stored, and after world x view x projection */
+        int pe = -1;
+        for (uint32_t i = 0; S.decl && i < S.decl->n; i++) if (S.decl->e[i].usage == 0 || S.decl->e[i].usage == 9) { pe = (int)i; break; }
+        D9* ibp = D(S.ib);
+        if (pe >= 0) {
+            uint32_t st = S.decl->e[pe].stream & 15;
+            D9* vbp = D(S.vb[st]);
+            for (int k = 0; k < 3 && vbp; k++) {
+                int64_t vi = (int64_t)first + k;
+                if (indexed && ibp) {
+                    uint64_t im = lock_mem(ibp);
+                    vi = ibp->fmt == 102 ? (int64_t)LD32(im + 4ull * (first + k)) : (int64_t)LD16(im + 2ull * (first + k));
+                }
+                vi += base;
+                uint64_t a = lock_mem(vbp) + S.vb_off[st] + (uint64_t)vi * S.vb_stride[st] + S.decl->e[pe].offset;
+                float p[4] = { f32of(LD32(a)), f32of(LD32(a + 4)), f32of(LD32(a + 8)), 1.0f };
+                float q[4] = { 0 }, r2[4] = { 0 }, o[4] = { 0 };
+                const float* W = S.xf[256]; const float* Vw = S.xf[2]; const float* P = S.xf[3];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) q[j] += p[m] * W[4 * m + j];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) r2[j] += q[m] * Vw[4 * m + j];
+                for (int j = 0; j < 4; j++) for (int m = 0; m < 4; m++) o[j] += r2[m] * P[4 * m + j];
+                host_log("[d3d9t]   v%d idx %lld: %g %g %g -> clip %g %g %g %g (ndc %g %g)", k, (long long)vi, p[0], p[1], p[2], o[0], o[1], o[2], o[3],
+                         o[3] ? o[0] / o[3] : 0.0f, o[3] ? o[1] / o[3] : 0.0f);
+            }
+        }
         const int ids[3] = { 256, 2, 3 };
         const char* nm[3] = { "world", "view", "proj" };
         for (int k = 0; k < 3; k++) {
