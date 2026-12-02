@@ -1182,7 +1182,7 @@ STUB(RegDeleteKeyA, 0)
 STUB(CreateSymbolicLinkA, 0)
 STUB(CreateHardLinkA, 0)
 
-/* ---- the rest of what Unreal Engine 2's Window.dll, WinDrv and Game.exe import (Shrek 2 found them): mostly the
+/* ---- the rest of what Unreal Engine 2's Window.dll, WinDrv and Game.exe import: mostly the
    editor's menus and dialogs, which a game never opens, plus a few calls the game itself makes at start-up ---- */
 void hle_PostThreadMessageW(CPU*);
 void hle_DefWindowProcW(CPU*);

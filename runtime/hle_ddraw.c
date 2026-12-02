@@ -1,4 +1,4 @@
-/* DirectDraw, as far as Direct3D 8/9-era games still touch it: Shrek 2's Game.exe (UE2) creates a DirectDraw object only
+/* DirectDraw, as far as Direct3D 8/9-era games still touch it: UE2 launchers (Game.exe) create a DirectDraw object only
    to ask IDirectDraw7::GetAvailableVidMem how much video memory there is, and others read the caps, the device
    identifier or the display mode the same way before creating their Direct3D device. Nothing is drawn through it:
    surfaces, clippers, palettes and mode changes are refused or accepted without effect. */

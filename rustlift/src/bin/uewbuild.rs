@@ -317,7 +317,7 @@ fn compile(j: &Value) {
         let mb = 190.0 + 62.0 * src_mb;
         let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let srcs = src.to_string_lossy().into_owned();
-        // one lifted function can be tens of megabytes of C on its own (Shrek 2's engine.dll has one at ~20 MB), and
+        // one lifted function can be tens of megabytes of C on its own (a UE2 Engine.dll has one at ~20 MB), and
         // clang's optimizer crashes on such a function at -O1 and up, so that whole file is compiled unoptimized
         let slow = generated && src_mb >= 16.0;
         if slow {

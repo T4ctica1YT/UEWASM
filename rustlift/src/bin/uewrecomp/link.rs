@@ -399,7 +399,7 @@ impl Linker {
             Some(Export::Rva(r)) => {
                 let a = m.base + r as u64;
                 // a runtime guard_<name> (undecorated) takes the import instead and calls the export itself: checks a
-                // game's use-after-free needs (Shrek 2 hands Bink a freed movie's handle) without reimplementing the DLL
+                // game's use-after-free needs (UE2 hands Bink a freed movie's handle) without reimplementing the DLL
                 let (base, pops) = undecorate(&name);
                 let g = format!("guard_{base}");
                 if self.hle.contains(&g) {

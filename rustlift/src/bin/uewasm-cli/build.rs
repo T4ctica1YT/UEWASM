@@ -40,7 +40,7 @@ fn s(x: &str) -> String {
 }
 
 /// a UPX-packed DLL unpacks itself at run time and then jumps to code that only exists in memory: nothing in the file
-/// can be translated, so it is left out of the build (Shrek 2 ships binkmake.dll and radutil.dll packed like this)
+/// can be translated, so it is left out of the build (some UE2 games ship RAD's binkmake.dll and radutil.dll packed like this)
 fn upx_packed(p: &Path) -> bool {
     let Ok(d) = std::fs::read(p) else { return false };
     let at = |o: usize, n: usize| d.get(o..o + n);

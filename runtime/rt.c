@@ -1451,7 +1451,7 @@ int rt_main(int argc, char** argv, const char* image_path)
 
 /* DLL start-up as Windows does it: modules the exe imports (directly or not) at process start, dependencies first; the
    rest at their first LoadLibrary. Starting a module that UE2 only loads later would run its static constructors before
-   the engine is ready for them (Shrek 2's driver DLLs registered names before Core's FName::StaticInit) */
+   the engine is ready for them (UE2's driver DLLs registered names before Core's FName::StaticInit) */
 static unsigned char* mod_started;
 static void start_module(CPU* c, size_t i)
 {
