@@ -82,7 +82,7 @@ enum Cmd {
         /// page switches, e.g. "eosdebug=1&netdebug=1"
         #[arg(long, default_value = "")]
         query: String,
-        /// keys to press, as seconds:key pairs, e.g. "190:Enter,200:Space"; a screenshot is saved just before each
+        /// keys to press, as seconds:key pairs, e.g. "190:Enter,200:Space" ("200:click@460x195" clicks there); a screenshot is saved just before each
         #[arg(long, default_value = "")]
         press: String,
         /// JavaScript run in the page before it loads (seed storage, stub an API)

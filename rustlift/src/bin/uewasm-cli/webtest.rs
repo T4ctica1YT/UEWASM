@@ -40,7 +40,15 @@ pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &st
     let mut keys = vec![];
     for p in press.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (t, k) = p.split_once(':').ok_or(format!("--press: {p} is not seconds:key"))?;
-        keys.push((t.parse::<f64>().map_err(|_| format!("--press: bad time {t}"))?, key_info(k)?));
+        let t = t.parse::<f64>().map_err(|_| format!("--press: bad time {t}"))?;
+        // click@XxY: a left click at page coordinates (menus that need the mouse)
+        if let Some(xy) = k.strip_prefix("click@") {
+            let (x, y) = xy.split_once('x').ok_or(format!("--press: {k} is not click@XxY"))?;
+            let (x, y) = (x.parse::<f64>().map_err(|_| "--press: bad click x")?, y.parse::<f64>().map_err(|_| "--press: bad click y")?);
+            keys.push((t, ("click", "", 0u32), (x, y)));
+        } else {
+            keys.push((t, key_info(k)?, (0.0, 0.0)));
+        }
     }
     keys.sort_by(|a, b| b.0.total_cmp(&a.0));
     let build_dir = std::fs::canonicalize(build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
@@ -66,14 +74,14 @@ pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &st
         while t0.elapsed().as_secs() < seconds {
             page.wait(&mut b, Duration::from_secs(2))?;
             while keys.last().is_some_and(|k| t0.elapsed().as_secs_f64() >= k.0) {
-                let (t, (key, code, vk)) = keys.pop().unwrap();
+                let (t, (key, code, vk), (cx, cy)) = keys.pop().unwrap();
                 if let Some(rd) = report_dir {
                     let _ = std::fs::create_dir_all(rd);
                     if let Ok(s) = page.screenshot(&mut b) {
                         let _ = std::fs::write(rd.join(format!("before-{t}s-{key}.png")), s);
                     }
                 }
-                page.key(&mut b, key, code, vk)?;
+                if key == "click" { page.click(&mut b, cx, cy)?; } else { page.key(&mut b, key, code, vk)?; }
                 page.console.push(format!("[test] pressed {key} at {:.1} s", t0.elapsed().as_secs_f64()));
             }
             let ts = Instant::now();

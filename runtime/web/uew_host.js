@@ -38,7 +38,16 @@ addToLibrary({
         const r = canvas.getBoundingClientRect();
         return [Math.round((e.clientX - r.left) * canvas.width / r.width), Math.round((e.clientY - r.top) * canvas.height / r.height)];
     };
-    canvas.addEventListener("mousemove", (e) => { const [x, y] = pos(e); q.push([4, x, y, e.movementX | 0, e.movementY | 0]); });
+    /* relative motion for DirectInput mice: movementX/Y, or the change in position when an event has none (synthetic
+       events, some embedders) */
+    let lastMx = null, lastMy = null;
+    canvas.addEventListener("mousemove", (e) => {
+      const [x, y] = pos(e);
+      let mx = e.movementX | 0, my = e.movementY | 0;
+      if (!mx && !my && lastMx !== null && !document.pointerLockElement) { mx = Math.round(x - lastMx); my = Math.round(y - lastMy); }
+      lastMx = x; lastMy = y;
+      q.push([4, x, y, mx, my]);
+    });
     const btn = [0, 2, 1, 3, 4];
     canvas.addEventListener("mousedown", (e) => { e.preventDefault(); q.push([5, btn[e.button] ?? 0, 1, 0, 0]); });
     window.addEventListener("mouseup", (e) => q.push([5, btn[e.button] ?? 0, 0, 0, 0]));

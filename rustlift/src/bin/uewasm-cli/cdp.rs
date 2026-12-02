@@ -266,7 +266,7 @@ impl Browser {
             self.call(Some(&sid), m, json!({}))?;
         }
         self.call(Some(&sid), "Emulation.setDeviceMetricsOverride", json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}))?;
-        Ok(Page { sid, urls: Default::default(), console: vec![], errors: vec![], failed: vec![], responses: vec![] })
+        Ok(Page { sid, urls: Default::default(), console: vec![], errors: vec![], failed: vec![], responses: vec![], mouse: (0.0, 0.0) })
     }
 
     pub fn close(mut self) {
@@ -299,6 +299,8 @@ pub struct Page {
     pub failed: Vec<String>,
     /// (url, status) of every response
     pub responses: Vec<(String, u64)>,
+    /// where the last synthetic mouse event left the pointer
+    pub mouse: (f64, f64),
 }
 
 fn arg_text(a: &Value) -> String {
@@ -401,8 +403,18 @@ impl Page {
 
     /// clicks at a point of the page (mouse down and up)
     pub fn click(&mut self, b: &mut Browser, x: f64, y: f64) -> Res<()> {
+        // moved there first, in steps over a few frames, so games that track the mouse from its motion follow it
+        let (x0, y0) = (self.mouse.0, self.mouse.1);
+        for i in 1..=20 {
+            let f = i as f64 / 20.0;
+            b.call(Some(&self.sid), "Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x0 + (x - x0) * f, "y": y0 + (y - y0) * f}))?;
+            let _ = b.pump(Duration::from_millis(30));
+        }
+        self.mouse = (x, y);
+        // held for a few frames: games that poll the button once a frame miss an instant press and release
         for t in ["mousePressed", "mouseReleased"] {
             b.call(Some(&self.sid), "Input.dispatchMouseEvent", json!({"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
+            if t == "mousePressed" { let _ = b.pump(Duration::from_millis(200)); }
         }
         Ok(())
     }

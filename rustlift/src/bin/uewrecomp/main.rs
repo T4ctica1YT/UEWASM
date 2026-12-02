@@ -204,7 +204,8 @@ fn recompile(job: &Value) {
     for m in &lk.modules {
         let p = &m.pe;
         let exports: Vec<u32> = p.exports.values().chain(p.exports_ord.values()).filter_map(|e| if let pe::Export::Rva(r) = e { Some(*r) } else { None }).collect();
-        let sj: Vec<u64> = if p.bits == 64 { p.imports.iter().filter(|i| SETJMP.contains(&i.name.as_str())).map(|i| m.base + i.iat_rva as u64).collect() } else { vec![] };
+        // setjmp imports by IAT slot: calls through them (directly, or through a jmp [slot] stub) are setjmp sites
+        let sj: Vec<u64> = p.imports.iter().filter(|i| SETJMP.contains(&i.name.as_str())).map(|i| m.base + i.iat_rva as u64).collect();
         let (eh_starts, eh_conts) = if p.bits == 32 {
             let secs: Vec<(u32, u32, bool)> = p.sections.iter().map(|s| (s.rva, s.vsize, s.executable())).collect();
             eh32::analyze(&p.image(m.base), m.base, &secs)

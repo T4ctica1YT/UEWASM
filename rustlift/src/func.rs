@@ -933,7 +933,15 @@ impl<'a> Func<'a> {
                 }
                 let p = self.ptr();
                 let push = format!("R(4) -= {p}; ST{}(R(4), {nxt});", p * 8);
-                if near && self.c.p.sj_funcs.contains(&ins.near_branch_target()) {
+                // 32-bit: call [slot] of a setjmp import (the memory operand's absolute address)
+                let sj_mem = self.ptr() == 4 && ins.op_kind(0) == OpKind::Memory && ins.memory_base() == Register::None && ins.memory_index() == Register::None
+                    && self.c.p.is_setjmp32_import(ins.memory_displacement64());
+                if sj_mem {
+                    let slot = ins.memory_displacement64();
+                    self.emit(format!("{push} SPILL(); rt_call(c, LD32({})); FILL(); {{ SPILL(); jmp_buf* sj_ = rt_sj_slot32(c, LD32(R(4)), {nxt}); if (setjmp(*sj_)) FILL(); }}", h(slot)));
+                    return Ok(false);
+                }
+                if near && (self.c.p.sj_funcs.contains(&ins.near_branch_target()) || (self.ptr() == 4 && self.c.p.is_setjmp32_import(ins.near_branch_target()))) {
                     let t = ins.near_branch_target();
                     let call = if self.c.roots.contains(&t) { format!("F_{:x}(c);", t) } else { format!("rt_call(c, {});", h(t)) };
                     self.emit(format!("{push} SPILL(); {call} FILL(); {{ SPILL(); jmp_buf* sj_ = rt_sj_slot32(c, LD32(R(4)), {nxt}); if (setjmp(*sj_)) FILL(); }}"));

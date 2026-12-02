@@ -141,7 +141,25 @@ impl Program {
         found
     }
 
+    /// 32-bit: a setjmp reached through an import, as a jmp [slot] stub at t (call stub) or a call [slot] (t = slot)
+    pub fn is_setjmp32_import(&self, t: u64) -> bool {
+        if self.m.sj_slots.contains(&t) {
+            return true;
+        }
+        let o = t.wrapping_sub(self.m.base);
+        let img = self.m.img;
+        if (o as i64) >= 0 && (o as usize) + 6 <= img.len() && img[o as usize] == 0xFF && img[o as usize + 1] == 0x25 {
+            let o = o as usize;
+            let slot = u32::from_le_bytes([img[o + 2], img[o + 3], img[o + 4], img[o + 5]]) as u64;
+            return self.m.sj_slots.contains(&slot);
+        }
+        false
+    }
+
     pub fn is_setjmp(&self, t: u64) -> bool {
+        if self.m.bits != 64 {
+            return false;   /* 32-bit setjmp sites: sj_funcs and is_setjmp32_import */
+        }
         if self.m.sj_slots.contains(&t) {
             return true;
         }
