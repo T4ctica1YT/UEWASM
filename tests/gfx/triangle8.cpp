@@ -553,6 +553,41 @@ static HRESULT draw_transformed(Obj8* dev)
     return hr;
 }
 
+/* texture alpha through the stages: a red quad at (80, 200) whose alpha is MODULATE(texture, diffuse) of a fully
+   transparent texture, alpha-blended, so the clear colour stays (UE2 draws its fonts this way) */
+static HRESULT draw_alpha_modulate(Obj8* dev)
+{
+    Obj8* clear = NULL;
+    HRESULT hr = create_texture(dev, &clear);
+    if (FAILED(hr) || !clear) return hr;
+    LockedRect8 lr = {};
+    if (SUCCEEDED(lock_rect(clear, &lr))) {
+        for (int y = 0; y < 2; y++)
+            for (int x = 0; x < 2; x++) *(DWORD*)((BYTE*)lr.pBits + y * lr.Pitch + x * 4) = 0x00FFFFFF;
+        unlock_rect(clear);
+    }
+    PsVertex8 q[6] = {
+        { 60, 180, 0.5f, 1.0f, 0xFFFF0000, 0, 0 }, { 100, 180, 0.5f, 1.0f, 0xFFFF0000, 1, 0 }, { 60, 220, 0.5f, 1.0f, 0xFFFF0000, 0, 1 },
+        { 100, 180, 0.5f, 1.0f, 0xFFFF0000, 1, 0 }, { 100, 220, 0.5f, 1.0f, 0xFFFF0000, 1, 1 }, { 60, 220, 0.5f, 1.0f, 0xFFFF0000, 0, 1 },
+    };
+    set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | 0x100);
+    set_texture(dev, clear);
+    set_tss(dev, D3DTSS_COLOROP, 3 /* SELECTARG2 */);
+    set_tss(dev, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    set_tss(dev, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    set_tss(dev, 5 /* ALPHAARG1 */, D3DTA_TEXTURE);
+    set_tss(dev, 6 /* ALPHAARG2 */, D3DTA_DIFFUSE);
+    set_rs(dev, 27 /* ALPHABLENDENABLE */, 1);
+    set_rs(dev, 19 /* SRCBLEND */, 5 /* SRCALPHA */);
+    set_rs(dev, 20 /* DESTBLEND */, 6 /* INVSRCALPHA */);
+    hr = draw_up(dev, D3DPT_TRIANGLELIST, 2, q, sizeof(PsVertex8));
+    set_rs(dev, 27, 0);
+    set_tss(dev, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    set_texture(dev, NULL);
+    release(clear);
+    return hr;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -722,7 +757,9 @@ int main()
     HRESULT psh = draw_ps_programs(dev, tex);
     HRESULT bh = draw_bump(dev, tex);
     HRESULT xh = draw_transformed(dev);
+    HRESULT ah = draw_alpha_modulate(dev);
     end_scene(dev);
+    printf("alpha modulate draw %s\n", SUCCEEDED(ah) ? "ok" : "failed");
     printf("transformed draw %s\n", SUCCEEDED(xh) ? "ok" : "failed");
     printf("bump draws %s\n", SUCCEEDED(bh) ? "ok" : "failed");
     printf("pixel shader draws %s\n", SUCCEEDED(psh) ? "ok" : "failed");

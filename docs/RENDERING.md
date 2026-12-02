@@ -480,7 +480,20 @@ shader once as translated to WGSL. Draws on the fixed-function path have no game
 `Module._uew_d3d9_trace()` from the page's console instead: it traces the next frame. Use it when a
 frame capture shows a draw doing something wrong, to tell a translation bug (the game asked for something else) from
 what the game really submitted. With Scaleform UIs, `pc6`/`pc7` are the colour transform (multiply, add) and
-`vc6`-`vc13` the position and texture matrices.
+`vc6`-`vc13` the position and texture matrices. Fixed-function draws also log their stage colour/alpha operations,
+alpha test, texture factor and first three vertices (as stored, and after world × view × projection), and clears
+are logged too.
+
+To find which draw of a frame goes wrong, let the frame build up one draw at a time:
+
+```
+uewasm-cli test <game>/web --seconds 190 --report out --capture-draws 0-40
+```
+
+At the end of the run it sets `Module._uew_d3d9_draw_limit(n)` for each n and saves `out/draws-NNNN.png`: the frame
+with only its first n draws, over a magenta back buffer (depth is left as the game leaves it). The first picture that
+looks wrong names the draw; trace that frame with `?d3d9trace` to see what it submitted. `A-B:step` skips; the export
+exists in builds with the debug panel (the default).
 
 To test the translator on a whole game, `uewtest extract-d3d9` pulls every D3D9 shader out of a UE3 game's
 shader caches (it unpacks LZO/zlib-compressed packages), and `wgsl_dump` / `uewtest wgsl-check` work on them unchanged.

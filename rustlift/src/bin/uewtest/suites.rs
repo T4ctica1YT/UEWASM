@@ -521,6 +521,10 @@ pub fn gfx(args: &[String]) -> bool {
         let xf = px(416, 95);
         println!("transformed pixel {xf:?} (expect about (0, 0, 255): world x view x projection applied as D3D does)");
         ok &= near(xf, if gamma { (0, 0, 63) } else { (0, 0, 255) }, if gamma { 12 } else { 40 });
+        // MODULATE alpha of a transparent texture: the alpha-blended red quad leaves the clear colour
+        let am = px(80, 200);
+        println!("alpha modulate pixel {am:?} (expect about {want:?}: the texture's alpha reaches the alpha stage)");
+        ok &= near(am, want, 12);
         let bem = px(560, 310);
         println!("bem pixel {bem:?} (expect about (128, 128, 0): the bump matrix reaches the shader)");
         ok &= near(bem, if gamma { (32, 32, 0) } else { (128, 128, 0) }, if gamma { 12 } else { 24 });

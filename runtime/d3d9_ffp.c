@@ -580,11 +580,11 @@ static void ps_color_op(TB* b, uint32_t op, int col0)
              op3(b, F_ADD, d, S_T(4), S_T(5));
              op3(b, F_SUB, d, S_T(0), S_T(6)); break;
     case 12: case 13: case 14: case 16: {
-        /* blend: arg1 + alpha * (arg2 - arg1), with that operation's alpha source */
+        /* blend: arg1 * alpha + arg2 * (1 - alpha) = arg2 + alpha * (arg1 - arg2), with that operation's alpha source */
         uint32_t a = op == 12 ? alpha : op == 13 ? S_TW(1) : op == 14 ? S_CW(289) : S_TW(0);
-        op2(b, F_MOV, D_T(6, MASK_X), a);
-        op3(b, F_SUB, D_T(6, MASK_XYZ), S_T(5), S_T(4));
-        op4(b, F_MAD, d, S_TX(6), S_T(6), S_T(4));
+        op2(b, F_MOV, D_T(10, MASK_X), a);
+        op3(b, F_SUB, D_T(6, MASK_XYZ), S_T(4), S_T(5));
+        op4(b, F_MAD, d, S_TX(10), S_T(6), S_T(5));
         break;
     }
     case 15: {                                     /* blend texture alpha PM: arg1 + arg2 * (1 - alpha) */
@@ -594,16 +594,29 @@ static void ps_color_op(TB* b, uint32_t op, int col0)
     }
     case 24: op3(b, F_DP3, d, S_T(4), S_T(5)); break;
     case 25: op4(b, F_MAD, d, S_T(5), S_T(3), S_T(4)); break;
-    case 26: op4(b, F_LRP, d, S_T(3), S_T(5), S_T(4)); break;
+    case 26: op4(b, F_LRP, d, S_T(3), S_T(4), S_T(5)); break;         /* arg0 * arg1 + (1 - arg0) * arg2 */
     default: op3(b, F_MUL, d, S_T(4), S_T(5)); break;
     }
 }
 
-/* alpha operation from r6/r7/r8 into r0.w */
-static void ps_alpha_op(TB* b, uint32_t op)
+/* alpha operation from r6 (arg1), r7 (arg2) and r8 (arg0) into r0.w */
+static void ps_alpha_op(TB* b, uint32_t op, int col0)
 {
     const uint32_t d = D_T(0, MASK_W);
     switch (op) {
+    case 12: case 13: case 14: case 16: {
+        /* blend: arg1 * alpha + arg2 * (1 - alpha), with that operation's alpha source */
+        uint32_t a = op == 12 ? (col0 >= 0 ? S_INW((uint32_t)col0) : S_CW(FFP_PS_MATERIAL)) : op == 13 ? S_TW(1) : op == 14 ? S_CW(289) : S_TW(0);
+        op2(b, F_MOV, D_T(10, MASK_X), a);
+        op3(b, F_SUB, D_T(5, MASK_W), S_T(6), S_T(7));
+        op4(b, F_MAD, d, S_TX(10), S_T(5), S_T(7));
+        break;
+    }
+    case 15:                                        /* blend texture alpha PM: arg1 + arg2 * (1 - texture alpha) */
+        op3(b, F_SUB, D_T(5, MASK_X), S_CX(L_ONE), S_TW(1));
+        op4(b, F_MAD, d, S_TX(5), S_T(7), S_T(6));
+        break;
+    case 25: op4(b, F_MAD, d, S_T(7), S_T(8), S_T(6)); break;          /* arg1 + arg2 * arg0 */
     case 1: break;
     case 2: op2(b, F_MOV, d, S_T(6)); break;
     case 3: op2(b, F_MOV, d, S_T(7)); break;
@@ -619,7 +632,7 @@ static void ps_alpha_op(TB* b, uint32_t op)
     case 11: op3(b, F_MUL, D_T(5, MASK_W), S_T(6), S_T(7));
              op3(b, F_ADD, d, S_T(6), S_T(7));
              op3(b, F_SUB, d, S_T(0), S_T(5)); break;
-    case 26: op4(b, F_LRP, d, S_T(8), S_T(7), S_T(6)); break;
+    case 26: op4(b, F_LRP, d, S_T(8), S_T(6), S_T(7)); break;         /* arg0 * arg1 + (1 - arg0) * arg2 */
     default: break;
     }
 }
@@ -669,10 +682,10 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
         ps_color_op(&b, cop, ff.out_col0);
         uint32_t aop = f->tss[s][4];
         if (aop != 1) {
-            ps_arg(&b, f->tss[s][5], s, tex_ok[s], ff.out_col0, ff.out_col1, 8);
-            ps_arg(&b, f->tss[s][6], s, tex_ok[s], ff.out_col0, ff.out_col1, 6);
-            ps_arg(&b, f->tss[s][27], s, tex_ok[s], ff.out_col0, ff.out_col1, 7); /* ALPHAARG0 */
-            ps_alpha_op(&b, aop);
+            ps_arg(&b, f->tss[s][5], s, tex_ok[s], ff.out_col0, ff.out_col1, 6);  /* ALPHAARG1 */
+            ps_arg(&b, f->tss[s][6], s, tex_ok[s], ff.out_col0, ff.out_col1, 7);  /* ALPHAARG2 */
+            ps_arg(&b, f->tss[s][27], s, tex_ok[s], ff.out_col0, ff.out_col1, 8); /* ALPHAARG0 */
+            ps_alpha_op(&b, aop, ff.out_col0);
         }
     }
     for (int i = 0; i < 6; i++) {
