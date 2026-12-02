@@ -651,7 +651,7 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
             tb_op(&b, coord);
             tb_op(&b, 0xA0E40800u | (uint32_t)s);
         }
-        ps_arg(&b, f->tss[s][25], s, tex_ok[s], ff.out_col0, ff.out_col1, 3);
+        ps_arg(&b, f->tss[s][26], s, tex_ok[s], ff.out_col0, ff.out_col1, 3);     /* COLORARG0 */
         ps_arg(&b, f->tss[s][2], s, tex_ok[s], ff.out_col0, ff.out_col1, 4);
         ps_arg(&b, f->tss[s][3], s, tex_ok[s], ff.out_col0, ff.out_col1, 5);
         ps_color_op(&b, cop, ff.out_col0);
@@ -659,7 +659,7 @@ uint32_t* ffp_build_ps(const FfpState* f, uint32_t* bytes)
         if (aop != 1) {
             ps_arg(&b, f->tss[s][5], s, tex_ok[s], ff.out_col0, ff.out_col1, 8);
             ps_arg(&b, f->tss[s][6], s, tex_ok[s], ff.out_col0, ff.out_col1, 6);
-            ps_arg(&b, f->tss[s][7], s, tex_ok[s], ff.out_col0, ff.out_col1, 7);
+            ps_arg(&b, f->tss[s][27], s, tex_ok[s], ff.out_col0, ff.out_col1, 7); /* ALPHAARG0 */
             ps_alpha_op(&b, aop);
         }
     }

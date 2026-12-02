@@ -683,13 +683,9 @@ static int sampler_state(uint32_t ty)
     default: return -1;
     }
 }
-static uint32_t stage_state(uint32_t ty)
-{
-    if (ty == 26) return 25;        /* COLORARG0 */
-    if (ty == 27) return 26;        /* ALPHAARG0 */
-    if (ty == 28) return 27;        /* RESULTARG */
-    return ty;
-}
+/* the stage states that are not sampler states keep their numbers in D3D9 (COLORARG0/ALPHAARG0/RESULTARG are 26-28 in
+   both) */
+static uint32_t stage_state(uint32_t ty) { return ty; }
 
 static void d8_dev_get_texture(CPU* c)
 {

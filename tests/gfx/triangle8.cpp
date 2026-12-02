@@ -463,6 +463,65 @@ static HRESULT draw_ps_programs(Obj8* dev, Obj8* tex)
     return result;
 }
 
+/* bump mapping: texbeml (ps.1.1) scales stage 1's white texture by t0.b * LSCALE (0.5) + LOFFSET (0), grey at
+   (440, 310); bem (ps.1.4) moves the coordinates (0, 0) by stage 0's matrix (1, 0 / 0, 2) times (0.5, 0.25), so r0 is
+   (0.5, 0.5, 0, 1) at (560, 310) */
+struct BumpVertex8 { float x, y, z, rhw; DWORD c; float u0, v0, u1, v1; };
+static HRESULT draw_bump(Obj8* dev, Obj8* tex)
+{
+    const DWORD beml[] = {
+        0xFFFF0101,
+        0x00000042, 0xB00F0000,                              /* tex t0 */
+        0x00000044, 0xB00F0001, 0xB0E40000,                  /* texbeml t1, t0 */
+        0x00000001, 0x800F0000, 0xB0E40001,                  /* mov r0, t1 */
+        0x0000FFFF,
+    };
+    const DWORD bem[] = {
+        0xFFFF0104,
+        0x00000051, 0xA00F0003, fbits(0.0f), fbits(0.0f), fbits(0.0f), fbits(1.0f),     /* def c3, 0, 0, 0, 1 */
+        0x00000051, 0xA00F0002, fbits(0.5f), fbits(0.25f), fbits(0.0f), fbits(0.0f),    /* def c2, 0.5, 0.25, 0, 0 */
+        0x00000040, 0x80070001, 0xB0E40000,                  /* texcrd r1.rgb, t0 */
+        0x00000040, 0x80070002, 0xB0E40001,                  /* texcrd r2.rgb, t1: (0.5, 0.25) on the bem quad */
+        0x00000059, 0x80030000, 0x80E40001, 0x80E40002,      /* bem r0.rg, r1, r2 (first phase only) */
+        0x0000FFFD,                                          /* phase */
+        0x00000001, 0x80080000, 0xA0E40003,                  /* mov r0.a, c3 */
+        0x00000001, 0x80040000, 0xA0E40003,                  /* mov r0.b, c3 */
+        0x0000FFFF,
+    };
+    typedef HRESULT (D8API *PFN_TSS)(Obj8*, DWORD, DWORD, DWORD);
+    PFN_TSS tss = (PFN_TSS)dev->vtbl[63];
+    tss(dev, 1, 22, fbits(0.5f));                            /* stage 1 BUMPENVLSCALE */
+    tss(dev, 1, 23, fbits(0.0f));                            /* BUMPENVLOFFSET */
+    tss(dev, 0, 7, fbits(1.0f)); tss(dev, 0, 8, fbits(0.0f)); /* stage 0 BUMPENVMAT00, 01 */
+    tss(dev, 0, 9, fbits(0.0f)); tss(dev, 0, 10, fbits(2.0f)); /* BUMPENVMAT10, 11 */
+    const DWORD* code[2] = { beml, bem };
+    HRESULT result = S_OK;
+    for (int k = 0; k < 2; k++) {
+        DWORD h = 0;
+        HRESULT hr = ((PFN_CREATE_PS)dev->vtbl[87])(dev, code[k], &h);
+        printf("bump shader %s %s\n", k ? "bem" : "texbeml", SUCCEEDED(hr) && h ? "ok" : "failed");
+        if (FAILED(hr)) fprintf(stderr, "bump shader %d: %08lx\n", k, (unsigned long)hr);
+        if (FAILED(hr) || !h) { result = hr; continue; }
+        float x0 = k ? 540.0f : 420.0f, x1 = x0 + 40.0f, y0 = 290.0f, y1 = 330.0f;
+        float u1 = k ? 0.5f : 0.0f, v1 = k ? 0.25f : 0.0f;
+        BumpVertex8 q[6] = {
+            { x0, y0, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 }, { x1, y0, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 }, { x0, y1, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 },
+            { x1, y0, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 }, { x1, y1, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 }, { x0, y1, 0.5f, 1.0f, 0xFFFFFFFF, 0, 0, u1, v1 },
+        };
+        set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | 0x200 /* TEX2 */);
+        set_texture(dev, tex);
+        ((PFN_SET_TEXTURE)dev->vtbl[61])(dev, 1, tex);
+        ((PFN_SET_PS)dev->vtbl[88])(dev, h);
+        hr = draw_up(dev, D3DPT_TRIANGLELIST, 2, q, sizeof(BumpVertex8));
+        if (FAILED(hr)) result = hr;
+        ((PFN_SET_PS)dev->vtbl[88])(dev, 0);
+        ((PFN_DELETE_VS)dev->vtbl[90])(dev, h);
+    }
+    ((PFN_SET_TEXTURE)dev->vtbl[61])(dev, 1, NULL);
+    set_texture(dev, NULL);
+    return result;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -630,7 +689,9 @@ int main()
     HRESULT lh = draw_lit_point(dev);
     HRESULT vh = draw_vs_program(dev);
     HRESULT psh = draw_ps_programs(dev, tex);
+    HRESULT bh = draw_bump(dev, tex);
     end_scene(dev);
+    printf("bump draws %s\n", SUCCEEDED(bh) ? "ok" : "failed");
     printf("pixel shader draws %s\n", SUCCEEDED(psh) ? "ok" : "failed");
     printf("program draw %s\n", SUCCEEDED(vh) ? "ok" : "failed");
     printf("lit point %s\n", SUCCEEDED(lh) ? "ok" : "failed");

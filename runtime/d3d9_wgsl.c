@@ -10,8 +10,8 @@
 
    Pixel shaders 1.x (Direct3D 8's only kind, and still common in D3D9 games) have no declarations: v0/v1 are the
    diffuse and specular colours, t0-t7 start out as the texture coordinates of the stages, texture instructions sample
-   the stage of their destination register, and the result is whatever r0 holds at the end. texbem/texbeml/bem need
-   the bump-environment matrix, which is not passed in, and are refused.
+   the stage of their destination register, and the result is whatever r0 holds at the end. texbem/texbeml/bem read
+   the stage's bump-environment matrix and luminance scale/offset from D3D9_CB_BUMP.
 
    A vertex shader built for a vertex declaration with integer elements read as floats (UBYTE4, SHORT2, SHORT4) gets
    a trailer after the END token: D3D9_INT_MAGIC, a mask of unsigned input registers and a mask of signed ones. */
@@ -494,6 +494,24 @@ static void ps1_tex(Tr* t, uint32_t op, Param* d, Param* s, int ns)
         snprintf(e, sizeof e, "%s", smp);
         break;
     case 85: snprintf(e, sizeof e, "vec4<f32>(dot(%s.xyz, (%s).xyz))", crd, src); break;     /* texdp3 */
+    case 67: case 68: {                 /* texbem / texbeml: the coordinates moved by the bump matrix times (du, dv) */
+        snprintf(cd, sizeof cd, "vec4<f32>(%s.xy + (%s).x * cb0[%d].xy + (%s).y * cb0[%d].zw, 0.0, 1.0)", crd, src, D3D9_CB_BUMP + 2 * (int)st,
+                 src, D3D9_CB_BUMP + 2 * (int)st);
+        sample_expr(t, st, cd, "s", "", "", smp, sizeof smp);
+        if (op == 68)                   /* luminance: the colour scaled by src.b * LSCALE + LOFFSET, clamped */
+            snprintf(e, sizeof e, "(%s * vec4<f32>(vec3<f32>(clamp((%s).z * cb0[%d].x + cb0[%d].y, 0.0, 1.0)), 1.0))", smp, src,
+                     D3D9_CB_BUMP + 2 * (int)st + 1, D3D9_CB_BUMP + 2 * (int)st + 1);
+        else snprintf(e, sizeof e, "%s", smp);
+        break;
+    }
+    case OP_BEM: {                      /* bem rN.rg, src0, src1 (1.4): src0.rg moved by stage N's matrix times src1.rg */
+        char b2[700];
+        if (ns < 2) { fail(t, "bem without two sources"); return; }
+        src_expr(t, &s[1], 0, b2, sizeof b2);
+        snprintf(e, sizeof e, "vec4<f32>((%s).xy + (%s).x * cb0[%d].xy + (%s).y * cb0[%d].zw, 0.0, 0.0)", src, b2, D3D9_CB_BUMP + 2 * (int)st,
+                 b2, D3D9_CB_BUMP + 2 * (int)st);
+        break;
+    }
     case 87: {                          /* texdepth rN (1.4): depth = r.x / r.y */
         char r[96];
         dst_lvalue(t, d, r, sizeof r);
@@ -502,7 +520,7 @@ static void ps1_tex(Tr* t, uint32_t op, Param* d, Param* s, int ns)
         return;
     }
     default:
-        fail(t, "pixel shader 1.x instruction %u (bump mapping needs the bump-environment matrix)", op);
+        fail(t, "pixel shader 1.x instruction %u", op);
         return;
     }
     write_dst(t, d, e, 0, NULL);

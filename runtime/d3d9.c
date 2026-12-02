@@ -312,7 +312,7 @@ static struct {
     uint32_t pp[16];                /* present parameters (as given) */
     uint32_t rs[NRS];
     uint32_t ss[21][14];            /* samplers 0-15, dmap 16, vertex 17-20 */
-    uint32_t tss[8][33];            /* D3D9 texture stage state, including COLORARG0 (25) and CONSTANT (32) */
+    uint32_t tss[8][33];            /* D3D9 texture stage state: COLORARG0/ALPHAARG0/RESULTARG 26-28, CONSTANT 32 */
     uint64_t tex[21];
     uint64_t rt[4], ds;
     uint32_t vp[6];
@@ -415,6 +415,12 @@ static void set_cb_extra(void)
     uint32_t tf = S.rs[60];
     p[4] = ((tf >> 16) & 0xFF) / 255.0f; p[5] = ((tf >> 8) & 0xFF) / 255.0f;
     p[6] = (tf & 0xFF) / 255.0f; p[7] = (tf >> 24) / 255.0f;
+    /* each stage's bump-environment matrix, luminance scale and offset (texbem, texbeml, bem) */
+    for (int s = 0; s < 8; s++) {
+        float* b = p + 4 * (D3D9_CB_BUMP - D3D9_CB_EXTRA + 2 * s);
+        for (int k = 0; k < 4; k++) b[k] = f32of(S.tss[s][7 + k]);
+        b[4] = f32of(S.tss[s][22]); b[5] = f32of(S.tss[s][23]); b[6] = b[7] = 0.0f;
+    }
     /* the fixed-function path's stage constants, material and screen transform live in its own buffers (update_ffp);
        writing them here would overwrite a game shader's c240-c255 */
     S.pcb_dirty = 1;
@@ -609,6 +615,7 @@ static void default_state(void)
         S.tss[s][2] = 2; S.tss[s][3] = 1;   /* COLORARG1 texture, COLORARG2 current */
         S.tss[s][5] = 2; S.tss[s][6] = 1;   /* ALPHAARG1 texture, ALPHAARG2 current */
         S.tss[s][11] = (uint32_t)s;         /* TEXCOORDINDEX */
+        S.tss[s][26] = S.tss[s][27] = S.tss[s][28] = 1;     /* COLORARG0, ALPHAARG0, RESULTARG: current */
         S.tss[s][32] = 0xFFFFFFFF;          /* CONSTANT */
     }
     memset(S.light, 0, sizeof S.light);
