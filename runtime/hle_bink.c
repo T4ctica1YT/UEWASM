@@ -2,9 +2,9 @@
    handles BinkOpen gives out and keep a call on a handle that is not one of them away from Bink.
 
    Unreal Engine 2 needs it: FBinkMovie::PreRender, called from the renderer's movie drawing, raises MovieEnded at a
-   movie's last frame; a script that starts the next movie from that event (Shrek 2's intro) deletes the movie object
-   the renderer is still drawing, and the renderer goes on to BinkCopyToBuffer with whatever now sits in the freed
-   object (Shrek 2: the next movie's path, so the "handle" is the UTF-16 text "s\"). On Windows that address happens to
+   movie's last frame; a script that starts the next movie from that event (a chain of intro movies) deletes the movie
+   object the renderer is still drawing, and the renderer goes on to BinkCopyToBuffer with whatever now sits in the
+   freed object (typically the next movie's path string, read as a "handle"). On Windows that address happens to
    hold readable non-zero bytes and Bink draws nothing useful for one frame; in guest memory it reads zeros, and Bink
    divides by the zero width. A copy from a handle Bink never gave out returns 0, as Bink does for a null handle. */
 #include "host.h"
