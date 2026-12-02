@@ -1290,7 +1290,7 @@ static void make_backbuffer(void)
 
 static Sh* builtin_vs(int tex);
 static Sh* builtin_ps(int tex);
-static int ffp_shaders(Decl* d, Sh** vs, Sh** ps);
+static int ffp_shaders(Decl* d, Sh** vs, Sh** ps, int for_ps);
 static int ffp_ps_for(Sh* vs, Sh** ps);
 
 static GpuShader* vs_variant(Sh* vs, uint32_t um, uint32_t sm)
@@ -1420,10 +1420,16 @@ static int draw_setup(uint32_t* instances)
     GpuCtx* x = &S.ctx;
     if (!S.decl) return 0;
     Sh* vs = S.vs, *ps = S.ps;
-    int ffp = 0, ffp_ps = 0;
+    int ffp = 0, ffp_ps = 0, ffp_vs = 0;
     if (!vs && !ps) {
-        if (!ffp_shaders(S.decl, &vs, &ps)) return 0;
+        if (!ffp_shaders(S.decl, &vs, &ps, 0)) return 0;
         ffp = 1;
+        update_ffp();
+    } else if (!vs) {
+        /* a game pixel shader (ps 1.x in D3D8 games) after the fixed-function vertex stage */
+        Sh* unused = NULL;
+        if (!ffp_shaders(S.decl, &vs, &unused, 1)) return 0;
+        ffp_vs = 1;
         update_ffp();
     } else if (vs && !ps) {
         /* a vertex shader feeding the fixed-function texture stages (D3D8/D3D9 games do this, UE2 for most of its
@@ -1431,10 +1437,6 @@ static int draw_setup(uint32_t* instances)
         if (!ffp_ps_for(vs, &ps)) return 0;
         ffp_ps = 1;
         update_ffp();
-    } else if (!vs) {
-        static int said;
-        if (said++ < 4) host_log("[d3d9] draw skipped: a pixel shader without a vertex shader is not supported here");
-        return 0;
     }
     if (!bind_targets(x)) return 0;
     bind_viewport(x);
@@ -1474,7 +1476,7 @@ static int draw_setup(uint32_t* instances)
     x->layout = decl_layout(S.decl, vs, inst, &um, &sm);
     x->sh[SH_VS] = vs_variant(vs, um, sm);
     x->sh[SH_PS] = ps->base;
-    x->cb[SH_VS][0] = ffp ? S.fvcb_r : S.vcb_r;
+    x->cb[SH_VS][0] = ffp || ffp_vs ? S.fvcb_r : S.vcb_r;
     x->cb[SH_PS][0] = ffp || ffp_ps ? S.fpcb_r : S.pcb_r;
     for (int i = 0; i < 16; i++) {
         D9* b = D(S.vb[i]);
@@ -1487,7 +1489,7 @@ static int draw_setup(uint32_t* instances)
     x->ib_format = ib && ib->fmt == 102 ? 42 : 57;
     x->ib_offset = 0;
     upload_constants();
-    if ((ffp || ffp_ps) && gpu->res_upload) {
+    if ((ffp || ffp_ps || ffp_vs) && gpu->res_upload) {
         /* the null renderer (native test builds) has no uploads */
         if (S.fvcb_dirty) { gpu->res_upload(S.fvcb_r, 0, NULL, S.fvcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fvcb_dirty = 0; }
         if (S.fpcb_dirty) { gpu->res_upload(S.fpcb_r, 0, NULL, S.fpcb, D3D9_CB_VEC4S * 16, D3D9_CB_VEC4S * 16); S.fpcb_dirty = 0; }
@@ -2186,10 +2188,11 @@ typedef struct { FfpState st; Sh *vs, *ps; } FfpEntry;
 static FfpEntry* ffp_cache;
 static int ffp_count, ffp_said;
 
-static int ffp_shaders(Decl* d, Sh** vs, Sh** ps)
+static int ffp_shaders(Decl* d, Sh** vs, Sh** ps, int for_ps)
 {
     FfpState f;
     ffp_state_from(&f, d);
+    f.shader_ps = for_ps;
     if (!ffp_cache) ffp_cache = calloc(FFP_CACHE, sizeof *ffp_cache);
     if (!ffp_cache) return 0;
     FfpState key = f;

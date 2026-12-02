@@ -414,6 +414,55 @@ static HRESULT draw_vs_program(Obj8* dev)
     return hr;
 }
 
+/* pixel shaders 1.1 and 1.4 after the fixed-function vertex stage: the white texture times the green vertex colour
+   plus blue from a constant set through SetPixelShaderConstant, so both quads come out cyan, at (200, 310) and
+   (320, 310). D3D8 has no other kind of pixel shader */
+typedef HRESULT (D8API *PFN_CREATE_PS)(Obj8*, const DWORD*, DWORD*);
+typedef HRESULT (D8API *PFN_SET_PS)(Obj8*, DWORD);
+typedef HRESULT (D8API *PFN_SET_PSC)(Obj8*, DWORD, const void*, DWORD);
+struct PsVertex8 { float x, y, z, rhw; DWORD c; float u, v; };
+static HRESULT draw_ps_programs(Obj8* dev, Obj8* tex)
+{
+    const DWORD ps11[] = {
+        0xFFFF0101,                                          /* ps.1.1 */
+        0x00000042, 0xB00F0000,                              /* tex t0 */
+        0x00000005, 0x800F0000, 0xB0E40000, 0x90E40000,      /* mul r0, t0, v0 */
+        0x00000002, 0x800F0000, 0x80E40000, 0xA0E40001,      /* add r0, r0, c1 */
+        0x0000FFFF,
+    };
+    const DWORD ps14[] = {
+        0xFFFF0104,                                          /* ps.1.4 */
+        0x00000042, 0x800F0000, 0xB0E40000,                  /* texld r0, t0 */
+        0x00000005, 0x800F0000, 0x80E40000, 0x90E40000,      /* mul r0, r0, v0 */
+        0x00000002, 0x800F0000, 0x80E40000, 0xA0E40001,      /* add r0, r0, c1 */
+        0x0000FFFF,
+    };
+    const DWORD* code[2] = { ps11, ps14 };
+    const float blue[4] = { 0.0f, 0.0f, 1.0f, 0.0f };
+    HRESULT result = S_OK;
+    for (int k = 0; k < 2; k++) {
+        DWORD h = 0;
+        HRESULT hr = ((PFN_CREATE_PS)dev->vtbl[87])(dev, code[k], &h);
+        printf("pixel shader 1.%d %s\n", k ? 4 : 1, SUCCEEDED(hr) && h ? "ok" : "failed");
+        if (FAILED(hr) || !h) { result = hr; continue; }
+        float x0 = k ? 300.0f : 180.0f, x1 = x0 + 40.0f, y0 = 290.0f, y1 = 330.0f;
+        PsVertex8 q[6] = {
+            { x0, y0, 0.5f, 1.0f, 0xFF00FF00, 0, 0 }, { x1, y0, 0.5f, 1.0f, 0xFF00FF00, 1, 0 }, { x0, y1, 0.5f, 1.0f, 0xFF00FF00, 0, 1 },
+            { x1, y0, 0.5f, 1.0f, 0xFF00FF00, 1, 0 }, { x1, y1, 0.5f, 1.0f, 0xFF00FF00, 1, 1 }, { x0, y1, 0.5f, 1.0f, 0xFF00FF00, 0, 1 },
+        };
+        set_vs(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | 0x100 /* TEX1 */);
+        set_texture(dev, tex);
+        ((PFN_SET_PS)dev->vtbl[88])(dev, h);
+        ((PFN_SET_PSC)dev->vtbl[91])(dev, 1, blue, 1);
+        hr = draw_up(dev, D3DPT_TRIANGLELIST, 2, q, sizeof(PsVertex8));
+        if (FAILED(hr)) result = hr;
+        ((PFN_SET_PS)dev->vtbl[88])(dev, 0);
+        ((PFN_DELETE_VS)dev->vtbl[90])(dev, h);   /* DeletePixelShader has the same shape */
+    }
+    set_texture(dev, NULL);
+    return result;
+}
+
 /* the gamma ramp reads back as the identity until set; a windowed device keeps a new ramp but D3D does not apply it,
    so the frame (and the pixels the harness checks) must come out unchanged */
 typedef HRESULT (D8API *PFN_SET_GAMMA)(Obj8*, DWORD, const WORD*);
@@ -580,7 +629,9 @@ int main()
     HRESULT ph = draw_point(dev);
     HRESULT lh = draw_lit_point(dev);
     HRESULT vh = draw_vs_program(dev);
+    HRESULT psh = draw_ps_programs(dev, tex);
     end_scene(dev);
+    printf("pixel shader draws %s\n", SUCCEEDED(psh) ? "ok" : "failed");
     printf("program draw %s\n", SUCCEEDED(vh) ? "ok" : "failed");
     printf("lit point %s\n", SUCCEEDED(lh) ? "ok" : "failed");
     gamma_check(dev);

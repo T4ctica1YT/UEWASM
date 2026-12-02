@@ -41,6 +41,9 @@ typedef struct {
        shader reads every texture coordinate and both colours from it, and fog as its oFog factor (1 = no fog), only
        when it writes one (shader_fog) */
     int shader_vs, shader_fog;
+    /* a game pixel shader reads the vertex half: both colours are always written (white diffuse and black specular
+       when the vertex has none and lighting is off, as D3D's fixed pipeline does) */
+    int shader_ps;
 } FfpState;
 
 /* constant registers the generated shaders read (vec4 units), filled by update_ffp() in d3d9.c */

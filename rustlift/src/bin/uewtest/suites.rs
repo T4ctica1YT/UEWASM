@@ -507,6 +507,12 @@ pub fn gfx(args: &[String]) -> bool {
         let prog = px(80, 306);
         println!("program pixel {prog:?} (expect about (255, 0, 255): declaration inputs and constants reach the shader)");
         ok &= near(prog, if gamma { (63, 0, 63) } else { (255, 0, 255) }, if gamma { 12 } else { 40 });
+        // pixel shaders 1.1 and 1.4 after the fixed-function vertex stage: texture x green vertex colour + blue constant
+        for (x, v) in [(200, "1.1"), (320, "1.4")] {
+            let p = px(x, 310);
+            println!("ps {v} pixel {p:?} (expect about (0, 255, 255): texture, vertex colour and constant reach the shader)");
+            ok &= near(p, if gamma { (0, 63, 63) } else { (0, 255, 255) }, if gamma { 12 } else { 40 });
+        }
     }
     println!("RENDER {}", if ok { "PASS" } else { "FAIL" });
     ok

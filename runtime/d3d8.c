@@ -3,10 +3,10 @@
    every D3D8 object owns the matching D3D9 object from d3d9.c and calls its HLE method with a synthetic
    CPU frame (d9_call). D3D8 state values that differ are translated here; the D3D9 device does the work.
 
-   The fixed-function path is the target: caps advertise no vertex/pixel shader versions, so a game that
-   honours them draws without shaders and d3d9.c generates the fixed-function shaders it needs. Declaration
-   only vertex shaders (CreateVertexShader with a NULL function) are converted to D3D9 declarations; real
-   D3D8 shader bytecode is handed to the D3D9 shader translator as-is. */
+   The fixed-function path is the default: caps advertise no vertex/pixel shader versions (unless ?d3d8shaders=1),
+   so a game that honours them draws without shaders and d3d9.c generates the fixed-function shaders it needs.
+   Vertex shaders get a D3D9 declaration made from their D3D8 one (and dcl instructions for its registers); pixel
+   shaders 1.x go to the D3D9 shader translator as they are. */
 
 #include "com.h"
 
@@ -152,9 +152,11 @@ static void fill_caps8(uint64_t p)
     float ps = 64.0f;
     memcpy(&k[44], &ps, 4);
     k[45] = 0xFFFFF; k[46] = 0xFFFF; k[47] = 16; k[48] = 255;
-    /* VertexShaderVersion, MaxVertexShaderConst, PixelShaderVersion and MaxPixelShaderValue stay zero: this
-       makes the D3D8 renderer use its fixed-function path, which d3d9.c implements. */
+    /* VertexShaderVersion, MaxVertexShaderConst and PixelShaderVersion stay zero by default, which keeps UE2's D3D8
+       renderer on its fixed-function path. ?d3d8shaders=1 reports vs.1.1 (96 constants) and ps.1.4 instead, for
+       trying a game's shader path: both translate (vertex declarations and pixel shaders 1.x) */
     float pv = 1.0f;
+    if (host_query_flag("d3d8shaders")) { k[49] = 0xFFFE0101u; k[50] = 96; k[51] = 0xFFFF0104u; pv = 8.0f; }
     memcpy(&k[52], &pv, 4);
 }
 

@@ -1,4 +1,4 @@
-/* Direct3D 9 shader bytecode (vs/ps 2.0, 2.x, 3.0, and vs 1.1) to WGSL.
+/* Direct3D 9 shader bytecode (vs/ps 2.0, 2.x, 3.0, vs 1.1 and ps 1.1-1.4) to WGSL.
 
    The output follows the conventions of the DXBC translator (dxbc_wgsl.c), so the WebGPU backend treats both alike:
    - constants: one uniform array per stage, cb0 (group 0 for vertex shaders, group 2 for pixel shaders). D3D9's float
@@ -7,6 +7,11 @@
      shaders) and the alpha test (pixel shaders). runtime/d3d9.c fills it in that layout.
    - textures and samplers: sampler sN is texture binding 16+N and sampler binding 160+N (group 1 or 3).
    - vertex inputs: location = input register; varyings: a location per output, matched by semantic (vs_out).
+
+   Pixel shaders 1.x (Direct3D 8's only kind, and still common in D3D9 games) have no declarations: v0/v1 are the
+   diffuse and specular colours, t0-t7 start out as the texture coordinates of the stages, texture instructions sample
+   the stage of their destination register, and the result is whatever r0 holds at the end. texbem/texbeml/bem need
+   the bump-environment matrix, which is not passed in, and are refused.
 
    A vertex shader built for a vertex declaration with integer elements read as floats (UBYTE4, SHORT2, SHORT4) gets
    a trailer after the END token: D3D9_INT_MAGIC, a mask of unsigned input registers and a mask of signed ones. */
@@ -87,6 +92,7 @@ typedef struct {
     SB body, funcs;
     SB* cur;
     int depth, loopn, in_label, done_main;
+    int tm_n;               /* ps 1.x: texm3x2/texm3x3 rows computed so far (tm.x, tm.y, tm.z) */
     int lstack[32], lsp;
     int err;
     char why[200];
@@ -415,6 +421,93 @@ static int param_count_sm1(uint32_t op)
     return -1;
 }
 
+/* ps 1.x parameter counts (the instruction token has no length before 2.0); tex and texcoord take a source in 1.4 */
+static int param_count_ps1(uint32_t op, int minor)
+{
+    switch (op) {
+    case OP_TEXCOORD: case OP_TEX: return minor >= 4 ? 2 : 1;
+    case OP_TEXKILL: case 87: return 1;
+    case 67: case 68: case 69: case 70: case 71: case 72: case 73: case 74: case 77: case 82: case 83: case 84: case 85: case 86:
+        return 2;
+    case 76: case OP_BEM: return 3;
+    case OP_PHASE: return 0;
+    }
+    return param_count_sm1(op);
+}
+
+/* ps 1.x: a texture instruction's result (a sample or coordinates) written to its destination register, whose number
+   is the stage it uses */
+static void ps1_tex(Tr* t, uint32_t op, Param* d, Param* s, int ns)
+{
+    char e[2400], smp[1800], src[700] = "", crd[64], cd[1000];
+    uint32_t st = d->num & 7;
+    snprintf(crd, sizeof crd, "tc[%u]", st);
+    if (ns > 0) src_expr(t, &s[0], 0, src, sizeof src);
+    switch (op) {
+    case OP_TEX:
+        /* tex tN samples stage N at its coordinates; texld rN, tM / rM (1.4) at the source */
+        sample_expr(t, st, t->minor >= 4 ? src : crd, "s", "", "", smp, sizeof smp);
+        snprintf(e, sizeof e, "%s", smp);
+        break;
+    case OP_TEXCOORD:
+        if (t->minor >= 4) snprintf(e, sizeof e, "vec4<f32>((%s).xyz, 1.0)", src);      /* texcrd: not clamped */
+        else snprintf(e, sizeof e, "vec4<f32>(clamp(%s.xyz, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0)", crd);
+        break;
+    case 69: case 70: case 82:          /* texreg2ar / texreg2gb / texreg2rgb */
+        if (op == 69) snprintf(cd, sizeof cd, "vec4<f32>((%s).w, (%s).x, 0.0, 1.0)", src, src);
+        else if (op == 70) snprintf(cd, sizeof cd, "vec4<f32>((%s).y, (%s).z, 0.0, 1.0)", src, src);
+        else snprintf(cd, sizeof cd, "vec4<f32>((%s).xyz, 1.0)", src);
+        sample_expr(t, st, cd, "s", "", "", smp, sizeof smp);
+        snprintf(e, sizeof e, "%s", smp);
+        break;
+    case 71: case 73:                   /* texm3x2pad / texm3x3pad: one row of the matrix */
+        if (t->tm_n > 1) t->tm_n = 0;
+        line(t, "tm.%c = dot(%s.xyz, (%s).xyz);", comp[t->tm_n++], crd, src);
+        return;
+    case 72: case 84:                   /* texm3x2tex / texm3x2depth */
+        line(t, "tm.y = dot(%s.xyz, (%s).xyz);", crd, src);
+        t->tm_n = 0;
+        if (op == 84) { t->odepth = 1; line(t, "odepth = select(1.0, tm.x / tm.y, tm.y != 0.0);"); return; }
+        sample_expr(t, st, "vec4<f32>(tm.xy, 0.0, 1.0)", "s", "", "", smp, sizeof smp);
+        snprintf(e, sizeof e, "%s", smp);
+        break;
+    case 74: case 86: case 76: case 77: /* texm3x3tex / texm3x3 / texm3x3spec / texm3x3vspec */
+        line(t, "tm.z = dot(%s.xyz, (%s).xyz);", crd, src);
+        t->tm_n = 0;
+        if (op == 86) { snprintf(e, sizeof e, "vec4<f32>(tm.xyz, 1.0)"); break; }
+        if (op == 74) snprintf(cd, sizeof cd, "vec4<f32>(tm.xyz, 1.0)");
+        else {
+            /* the eye vector reflected about the normal tm: 2 N (N.E) / (N.N) - E. texm3x3vspec takes E from the w of
+               the three rows' texture coordinates */
+            char eye[700];
+            if (op == 76 && ns > 1) src_expr(t, &s[1], 0, eye, sizeof eye);
+            else snprintf(eye, sizeof eye, "vec4<f32>(tc[%u].w, tc[%u].w, tc[%u].w, 0.0)", (st + 6) & 7, (st + 7) & 7, st);
+            snprintf(cd, sizeof cd, "vec4<f32>(2.0 * tm.xyz * dot(tm.xyz, (%s).xyz) / max(dot(tm.xyz, tm.xyz), 1e-20) - (%s).xyz, 1.0)", eye, eye);
+        }
+        t->samp_dim[st] = 6;            /* these address cube maps */
+        sample_expr(t, st, cd, "s", "", "", smp, sizeof smp);
+        snprintf(e, sizeof e, "%s", smp);
+        break;
+    case 83:                            /* texdp3tex: a 1D lookup at dot(coordinates, source) */
+        snprintf(cd, sizeof cd, "vec4<f32>(dot(%s.xyz, (%s).xyz), 0.0, 0.0, 1.0)", crd, src);
+        sample_expr(t, st, cd, "s", "", "", smp, sizeof smp);
+        snprintf(e, sizeof e, "%s", smp);
+        break;
+    case 85: snprintf(e, sizeof e, "vec4<f32>(dot(%s.xyz, (%s).xyz))", crd, src); break;     /* texdp3 */
+    case 87: {                          /* texdepth rN (1.4): depth = r.x / r.y */
+        char r[96];
+        dst_lvalue(t, d, r, sizeof r);
+        t->odepth = 1;
+        line(t, "odepth = select(1.0, %s.x / %s.y, %s.y != 0.0);", r, r, r);
+        return;
+    }
+    default:
+        fail(t, "pixel shader 1.x instruction %u (bump mapping needs the bump-environment matrix)", op);
+        return;
+    }
+    write_dst(t, d, e, 0, NULL);
+}
+
 static void emit(Tr* t, uint32_t op, uint32_t ctrl, int pred, Param* pp, Param* d, Param* s, int ns)
 {
     char a[1024], b2[1024], c3[1024], e[3400];
@@ -520,8 +613,8 @@ static int run(Tr* t, int emit_code)
         size_t len;
         if (t->major >= 2) len = (tok >> 24) & 0xF;
         else {
-            int pc = param_count_sm1(op);
-            if (pc < 0) { fail(t, "vs 1.x opcode %u", op); break; }
+            int pc = t->ps ? param_count_ps1(op, t->minor) : param_count_sm1(op);
+            if (pc < 0) { fail(t, "%s 1.x opcode %u", t->ps ? "ps" : "vs", op); break; }
             len = (size_t)pc;
             if (op == OP_DCL) len = 2;
         }
@@ -691,7 +784,12 @@ static int run(Tr* t, int emit_code)
         }
         case OP_TEXCOORD: case OP_BEM: case 67: case 68: case 69: case 70: case 71: case 72: case 73: case 74: case 76: case 77:
         case 82: case 83: case 84: case 85: case 86: case 87:
-            fail(t, "pixel shader 1.x instruction %u", op);
+            if (t->ps && t->major < 2) ps1_tex(t, op, &d, s, ns);
+            else fail(t, "pixel shader 1.x instruction %u", op);
+            break;
+        case OP_TEX:
+            if (t->ps && t->major < 2) { ps1_tex(t, op, &d, s, ns); break; }
+            emit(t, op, ctrl, pred, &pp, &d, s, ns);
             break;
         default:
             /* sincos in 2.x carries two constant sources that only the hardware of the day needed */
@@ -719,7 +817,13 @@ static int parse_header(Tr* t, const uint8_t* code, size_t size)
     t->ps = (v & 0xFFFF0000u) == 0xFFFF0000u;
     t->major = (int)((v >> 8) & 0xFF);
     t->minor = (int)(v & 0xFF);
-    if (t->ps && t->major < 2) { fail(t, "pixel shader 1.%d is not supported", t->minor); return 0; }
+    if (t->ps && t->major < 2) {
+        /* ps 1.x declares nothing: the two colours and every stage's texture coordinates are its inputs */
+        if (t->major < 1) { fail(t, "pixel shader %d.%d", t->major, t->minor); return 0; }
+        for (int k = 0; k < 2; k++) { t->vin[k].used = 1; t->vin[k].usage = 10; t->vin[k].index = (uint32_t)k; }
+        for (int k = 0; k < 8; k++) { t->vin[8 + k].used = 1; t->vin[8 + k].usage = 5; t->vin[8 + k].index = (uint32_t)k; }
+        t->ocol = 1;
+    }
     /* the integer-input trailer after END */
     for (size_t i = 1; i + 2 < t->n; i++)
         if (t->t[i] == 0x0000FFFFu && t->t[i + 1] == D3D9_INT_MAGIC) { t->int_u = t->t[i + 2]; t->int_s = i + 3 < t->n ? t->t[i + 3] : 0; break; }
@@ -803,6 +907,7 @@ int d3d9_to_wgsl(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxWgsl
     if (t->ps) sp(&w, "var<private> tc: array<vec4<f32>, 8>;\nvar<private> oc: array<vec4<f32>, 4>;\nvar<private> odepth: f32;\n"
                      "var<private> vpos: vec4<f32>;\nvar<private> vface: vec4<f32>;\n");
     else sp(&w, "var<private> o: array<vec4<f32>, 16>;\nvar<private> opos: vec4<f32>;\n");
+    if (t->ps && t->major < 2) sp(&w, "var<private> tm: vec4<f32>;\n");
     sp(&w, "var<private> a0: vec4<i32>;\nvar<private> aL: i32;\nvar<private> aLf: vec4<f32>;\nvar<private> p0: vec4<bool>;\n");
     if (t->funcs.p) sp(&w, "%s", t->funcs.p);
     sp(&w, "fn uew_body() {\n%s", t->body.p ? t->body.p : "}\n");
@@ -878,6 +983,7 @@ int d3d9_to_wgsl(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxWgsl
             else sp(&w, "    v[%d] = i.l%d;\n", k, loc[k]);
         }
         sp(&w, "    odepth = i.pos.z;\n    uew_body();\n");
+        if (t->major < 2) sp(&w, "    oc[0] = r0;\n");   /* ps 1.x: the colour is what r0 holds at the end */
         /* alpha test, which D3D9 applies after the shader: cb extra .x = D3DCMPFUNC (8 = always), .y = reference */
         sp(&w, "    let af_ = i32(cb0[%d].x); let ar_ = cb0[%d].y; let aa_ = oc[0].w;\n", D3D9_CB_EXTRA, D3D9_CB_EXTRA);
         sp(&w, "    if (af_ != 8 && !((af_ == 2 && aa_ < ar_) || (af_ == 3 && aa_ == ar_) || (af_ == 4 && aa_ <= ar_) || (af_ == 5 && aa_ > ar_) || "

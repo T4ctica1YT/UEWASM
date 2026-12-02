@@ -184,8 +184,8 @@ static void scan(const FfpState* f, FF* ff)
         ff->out_clip = -1;
         return;
     }
-    ff->out_col0 = ((f->color_vertex && ff->col[0] >= 0) || ff->lit) ? slot++ : -1;
-    ff->out_col1 = ((f->color_vertex && ff->col[1] >= 0) || (ff->lit && f->specular)) ? slot++ : -1;
+    ff->out_col0 = ((f->color_vertex && ff->col[0] >= 0) || ff->lit || f->shader_ps) ? slot++ : -1;
+    ff->out_col1 = ((f->color_vertex && ff->col[1] >= 0) || (ff->lit && f->specular) || f->shader_ps) ? slot++ : -1;
     ff->out_fog = f->fog ? slot++ : -1;
     ff->out_clip = f->clip_planes ? slot++ : -1;
 }
@@ -505,10 +505,13 @@ uint32_t* ffp_build_vs(const FfpState* f, uint32_t* bytes)
             vs_light(&b, FFP_VS_LIGHTS + FFP_VS_LIGHT_STRIDE * i, &f->light[i]);
         op2(&b, F_MOV, D_T(2, MASK_W), S_TW(8));
         op2(&b, F_MOV, D_OUT(ff.out_col0, MASK_ALL), S_T(2));
-        if (ff.out_col1 >= 0) op2(&b, F_MOV, D_OUT(ff.out_col1, MASK_XYZ), S_T(3));
+        if (ff.out_col1 >= 0 && f->specular) op2(&b, F_MOV, D_OUT(ff.out_col1, MASK_XYZ), S_T(3));
+        else if (ff.out_col1 >= 0) op2(&b, F_MOV, D_OUT(ff.out_col1, MASK_ALL), S_CX(L_ZERO));
     } else {
         if (f->color_vertex && ff.col[0] >= 0) op2(&b, F_MOV, D_OUT(ff.out_col0, MASK_ALL), S_IN(ff.col[0]));
+        else if (ff.out_col0 >= 0) op2(&b, F_MOV, D_OUT(ff.out_col0, MASK_ALL), S_CX(L_ONE));
         if (f->color_vertex && ff.col[1] >= 0) op2(&b, F_MOV, D_OUT(ff.out_col1, MASK_ALL), S_IN(ff.col[1]));
+        else if (ff.out_col1 >= 0) op2(&b, F_MOV, D_OUT(ff.out_col1, MASK_ALL), S_CX(L_ZERO));
     }
     for (int i = 0; i < 8; i++) if (ff.out_tc[i] >= 0) vs_texcoord(&b, f, &ff, i, ff.out_tc[i]);
     if (ff.out_fog >= 0) {
