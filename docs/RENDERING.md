@@ -81,7 +81,7 @@ skipped** (draws dropped because their pipeline wasn't ready).
 | Spiky or stretched triangles | Vertex format or typed buffer read | `?expandbuffers=1`, then report |
 | Inside-out models or missing faces | Cull mode or winding | `?nocull=1` to confirm, then report |
 | Shadows missing or blocky | Depth comparison sampling | `?fulldepthmask=1` to confirm, then report |
-| Everything looks right but the GPU is slow | Heavy post-processing | `--quality low` (see [PERFORMANCE.md](PERFORMANCE.md)) |
+| Everything looks right but the GPU is slow | Heavy post-processing | `--quality low` (see [FPS.md](FPS.md)) |
 
 ---
 
@@ -228,7 +228,7 @@ caches compiled shaders, so a second run through the same area is much smoother.
 - `[hitch] … MB in N downloads` means the frame waited for game files to download.
 - `[hitch] GPU took … ms` means the GPU itself was slow on that frame.
 
-See [PERFORMANCE.md](PERFORMANCE.md) for the build options that reduce stutter and raise FPS.
+See [FPS.md](FPS.md) for the build options that reduce stutter and raise FPS.
 
 ---
 

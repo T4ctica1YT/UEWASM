@@ -2,7 +2,9 @@
 
 A recompiled game runs the original x86 code as WebAssembly and replays every Direct3D 11 call on WebGPU, so
 both the CPU side and the GPU side cost more than they do natively. This page lists what actually makes a
-difference, roughly in order of impact. For visual problems, see [RENDERING.md](RENDERING.md).
+difference, roughly in order of impact. For visual problems, see [RENDERING.md](RENDERING.md);
+[PERF-REPORT.md](PERF-REPORT.md) is a worked pass over one build and the switches it added, and
+[RAM.md](RAM.md) is the memory plan.
 
 ## 1. Find out what's slow
 
@@ -13,12 +15,44 @@ frame time and the worst frame in each half second. Then open the debug panel (`
 | Log line | What's slow | Go to |
 |---|---|---|
 | `[hitch] … N new shaders, N new pipelines` | First-time shader compiling | [Shader stutter](#3-shader-stutter) |
-| `[hitch] … MB in N downloads (… ms waiting)` | Game files still downloading | [Downloads](#5-downloads-and-loading) |
+| `[hitch] … MB in N downloads (… ms waiting)` | Game files still downloading | [Downloads](#5-downloads-and-loading-stutter-and-startup) |
 | `[hitch] GPU took … ms for a frame` | The GPU | [GPU-bound](#4-gpu-bound) |
 | Low FPS with no hitch lines | The CPU (game code and draw calls) | [CPU-bound](#2-cpu-bound) |
 
 `?gpuprof=1` in the address logs the slowest GPU passes of slow frames (`[gpuprof]` lines), along with the shader
 behind the worst one.
+
+### A repeatable baseline
+
+`uewasm-cli test` runs a build headless for a fixed time and can write the frame-rate and load numbers into one
+`report.json`: `fps_avg` (browser frames), `game_fps` (the runtime's own last 600 frames), `shaders`,
+`first_present_s`, `hitches`, `draws_max`, `module_mb` and `package_mb`. Save one run as the baseline and compare
+each change against it:
+
+```
+uewasm-cli test builds\MyGame\web --seconds 60 --report perf\base
+uewasm-cli test builds\MyGame\web --seconds 60 --report perf\after --baseline perf\base\report.json
+```
+
+The second command prints what moved and which way (frame rate up is better; load time, hitches and draw calls
+down are better, and a smaller package loads sooner), so a change can be kept or dropped on its numbers instead
+of a hunch. `game_fps` stays null until 600 frames have been presented, because the runtime logs `[fps]` every
+600 frames. A run that never presents a frame reports `first_present_s: null` and `screen_variance` 0, which is
+how a build that hangs before its first frame shows up.
+
+## The frame-rate pass, in order
+
+The [performance report](PERF-REPORT.md) records the status of each step.
+
+1. **CPU hot paths.** `--threads real`, then `--opt -O3`, `--lto` and `--names`. See [CPU-bound](#2-cpu-bound).
+2. **Draw-call overhead.** Find the expensive counter in the per-frame `[webgpu]` line before changing anything.
+   See [CPU-bound](#2-cpu-bound).
+3. **Shaders.** Keep background compiling; `?skipshaders=1` and `?syncshaders=1` are diagnostics, not defaults.
+   See [Shader stutter](#3-shader-stutter).
+4. **Web runtime and release settings.** Measure release builds only: `--no-debug-panel`, with DevTools closed.
+5. **GPU-friendly settings first.** `r.ScreenPercentage 70` before `--resolution`, then `--quality medium` and
+   `low`. See [GPU-bound](#4-gpu-bound).
+6. **Fallback cuts.** Only when 1–5 have been measured and are not enough; record each cut's cost.
 
 ## 2. CPU-bound
 
@@ -31,6 +65,9 @@ translated on the CPU.
   do a lot of work outside the render thread (physics, animation, streaming). It needs WebGPU and `https://` or
   `localhost`, and the build includes a service worker for the cross-origin isolation it needs.
 - **`--opt -O3`.** Slightly faster code, a longer build and a larger download.
+- **`--opt -Oz`.** The opposite trade: the smallest module, so it downloads and starts sooner, at some cost in
+  frame rate. **`--lto`** (experimental, a much longer build) can inline across the lifted code and the runtime.
+  Measure either with the baseline command above before making it a default.
 - **Keep DevTools closed while playing.** An open debugger makes WebAssembly noticeably slower.
 - **Remove the debug panel from release builds** (`--no-debug-panel`). It also removes the debug hooks.
 
@@ -76,53 +113,20 @@ stutters and the second one doesn't: the browser keeps compiled shaders in its c
 - **Check that the browser uses the GPU.** `chrome://gpu` should say WebGPU is **Hardware accelerated**. A
   `software fallback!` line in the log means everything is drawn on the CPU.
 
-## 5. Downloads and loading
+## 5. Downloads and loading (stutter and startup)
 
 - The page downloads game files as they're read and remembers what was read during startup, so the second
   launch prefetches it. Hosting with **HTTP Range** support (most static hosts, including Cloudflare Pages)
   avoids re-downloading whole parts.
 - **`--compress`** makes the download smaller. Audio is left alone because it's already compressed.
 - **`--video-height 720`** re-encodes large intro videos so they decode faster.
-- **`--wasm-opt`** makes the module about 10% smaller, so it starts sooner.
-
-## 6. Memory
-
-If the tab crashes or the browser reports it's out of memory:
-
-- `--mem-mb` is the game's own memory. A normal build holds up to 3584 MB, since the whole module gets 4 GB.
-- `--mem-limit-gb` caps the whole game, including the file cache and video memory. Lower it on PCs with 8 GB
-  of RAM or less.
-
-### More than 3.5 GB of game memory: `--mem64`
-
-Some games need more than a normal build can hold. Rocket League, for example, loads its whole shader cache
-(about 3.95 GB unpacked) when it starts. `--mem64` builds the module with 64-bit WebAssembly memory, which browsers
-allow up to 16 GB, so `--mem-mb` can go up to 15360. Asking for more than 3584 MB turns it on by itself, and the
-build says so.
-
-- **It costs speed.** Every guest memory access uses 64-bit addresses and a bounds check that a normal build
-  mostly gets for free. Use it only for games that run out of memory without it.
-- **It needs WebAssembly memory64**: current Chrome, Edge or Brave. Other browsers get a message on the page
-  instead of the game.
-- **Raise `--mem-limit-gb` too.** The limit includes the game memory: at the default of 8, video memory shrinks as
-  `--mem-mb` grows, down to its 512 MB minimum from about 6800 MB.
-- It compiles into its own object folders (`wobj_m64…`, and `obj_m64` for `--native`), so a normal build of the
-  same game keeps its compiled files.
-
-## 7. Building faster
-
-These don't change the result, only how long the build takes:
-
-- **`--priority low`** keeps the PC usable during a build. It's slower but produces the same output.
-- Rebuilding into the same output folder only recompiles lifted files that changed.
+- **`--wasm-opt`** makes the module smaller, so it starts sooner; the measurement is in [RAM.md](RAM.md) (RAM pass
+  item 4), and the link's other passes can shrink it further.
 
 ## Unreal Engine 3 games
 
 - `--quality` doesn't apply: UE3 keeps its own settings, so lower graphics in the game's options menu.
 - 32-bit UE3 games: start with `--threads real`, which Dishonored needs to get past its start-up.
-- 64-bit UE3 games with large shader caches (Rocket League) need about 7 GB of game memory (`--mem-mb 7168`, which
-  turns on `--mem64`). Each running copy then uses about 10 GB of RAM: close other copies, and close the tab rather
-  than reloading it, because a reload doesn't free the old copy right away.
 
 ## A good starting point
 

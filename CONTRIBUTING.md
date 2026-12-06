@@ -103,8 +103,8 @@ All of them compare against native Windows. Run the ones that match the change:
 | UE2 install detection and ANSI/Windows-1252 config patching | `cargo test --release --manifest-path rustlift/Cargo.toml --lib`, `cargo test --release --manifest-path rustlift/Cargo.toml --test ue2_e2e` |
 
 Then check a real game or two still boots and renders as before. For performance changes, measure frame rate before
-and after ([docs/PERFORMANCE.md](docs/PERFORMANCE.md) shows how to simulate a slow laptop). Results vary from run to
-run, so compare more than one run.
+and after ([docs/FPS.md](docs/FPS.md) shows how to simulate a slow laptop) and peak memory
+([docs/RAM.md](docs/RAM.md)). Results vary from run to run, so compare more than one run.
 
 ## Where to look when something breaks
 
@@ -113,5 +113,5 @@ run, so compare more than one run.
 | a crash or hang | [docs/DEBUGGING.md](docs/DEBUGGING.md) |
 | wrong output with no crash (bad data, failed checksums) | [docs/LIFTER.md](docs/LIFTER.md) |
 | missing or wrong graphics | [docs/RENDERING.md](docs/RENDERING.md) |
-| slow frames | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) |
+| slow frames | [docs/FPS.md](docs/FPS.md) |
 | sign-in, servers, Steam, EOS | [docs/ONLINE.md](docs/ONLINE.md) |

@@ -1,8 +1,6 @@
 <h1 align="center">
   <br>
-  <a>
   <img src="assets/logo.png" alt="UEWASM" width="200">
-</a>
 
   <br>
   <b>UEWASM</b>
@@ -139,7 +137,9 @@ sprites and point lists, clip planes, fog, state blocks, texture palettes and D3
 verified against a retail build. See
 [Unreal Engine 2 games](#unreal-engine-2-games).
 
- <td align="center">
+<table>
+  <tr>
+    <td align="center">
       <strong>Hello Neighbor</strong><br>
       <img src="assets/ss/hn.png" width="500" alt="Hello Neighbor Running in a Web browser">
     </td>
@@ -151,7 +151,9 @@ verified against a retail build. See
       <strong>Dead As Disco</strong><br>
       <img src="assets/ss/DaD.png" width="500" alt="Dead as Disco Running in a Web browser">
     </td>
-    
+  </tr>
+</table>
+
 ## Building Options
 
 When building a game with UEWASM, the tool give you many choices on how the game can be built such as the following:
@@ -164,7 +166,7 @@ When building a game with UEWASM, the tool give you many choices on how the game
 | `--opt` | `-O2`, `-O3`, `-Os` | Speed vs. download size. |
 | `--emsdk` | folder | Where the Emscripten SDK is, if not in `%USERPROFILE%\emsdk` or `EMSDK` (the desktop app's choice is used otherwise). |
 | `--mem-mb` | number (default `3072`) | Guest memory. A normal build holds up to 3584 MB (the whole module gets 4 GB); more than that turns on `--mem64`, which allows up to 15360 MB. |
-| `--mem64` |N/A| Build with 64-bit WebAssembly memory (wasm64), for games that need more than ~3.5 GB. Browsers give such a module up to 16 GB. A little slower (64-bit addresses and bounds checks), so it is only used when asked for or when `--mem-mb` is over 3584. Needs a browser with WebAssembly memory64 (current Chrome, Edge or Brave); in others the page says so instead of starting. See [docs/PERFORMANCE.md](docs/PERFORMANCE.md#more-than-35-gb-of-game-memory---mem64). |
+| `--mem64` |N/A| Build with 64-bit WebAssembly memory (wasm64), for games that need more than ~3.5 GB. Browsers give such a module up to 16 GB. A little slower (64-bit addresses and bounds checks), so it is only used when asked for or when `--mem-mb` is over 3584. Needs a browser with WebAssembly memory64 (current Chrome, Edge or Brave); in others the page says so instead of starting. See [docs/RAM.md](docs/RAM.md#more-than-35-gb-of-game-memory---mem64). |
 | `--mem-limit-gb` | number (default `8`) | How much memory the built game may use when run, split between game memory, the download cache and video memory. |
 | `--aes-key` | `0x` + 64 hex digits | Decrypt AES-encrypted `.pak` files with your own key so the browser can read them. The key is checked before the build starts; a wrong key stops the build. |
 | `--resolution` | e.g. `1280x720`, `native` | Render size. The page scales it to fit the window, so a lower value helps slow machines. `native` renders at the window's own pixel size (rounded down to a multiple of 8) so text and menus stay sharp; Unreal Engine 3 games are given it with `-ResX`/`-ResY`. `?res=native` or `?res=WxH` in the page address overrides it. |
@@ -218,7 +220,7 @@ Page parameters: `?arg=-foo` adds launch arguments; `?filetrace=1`, `?netdebug=1
 - **Black screen, too dark, flickering, missing objects or garbage on screen:** see [docs/RENDERING.md](docs/RENDERING.md).
   It explains every `[webgpu]` log line, the page switches that isolate a problem, Unreal settings that work around
   broken effects, frame capture, and how to fix the shader translator itself.
-- **Low FPS or stutter:** see [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Low FPS or stutter:** see [docs/FPS.md](docs/FPS.md).
 - **Crashes and hangs:** see [docs/DEBUGGING.md](docs/DEBUGGING.md) (writing the log to a file with `uewasm-cli serve --log`,
   readable crash stacks, `?tracering=1`, `?watch=`, `?memdebug=1`, debug builds).
 
@@ -364,6 +366,7 @@ uewtest gfx webgpu d3d9      # the Direct3D 9 version (32-bit, Shader Model 3)
 uewtest gfx webgpu d3d8      # the Direct3D 8 version (32-bit fixed function: texture, buffers, declaration, draw, state blocks, palettes, ZBIAS, plain and lit point lists, gamma ramp)
 uewtest gfx webgpu d3d8 gamma   # the same with ?gamma=1: the test's dark gamma ramp applied, every checked pixel a quarter as bright
 uewtest mic                  # DirectSound capture: the web build with ?mic=1 and the browser's fake microphone must hear its tone
+uewtest gfx webgpu volume    # a D3D11 volume texture rendered through a geometry shader
 uewtest isa --wasm           # ~1200 instruction forms on random inputs: real CPU vs recompiled, bit-exact
 uewtest web                  # game files over HTTP (raw and deflated, with and without Range) and saved progress
 uewtest net                  # real TCP, UDP, HTTPS (Schannel, libcurl-style checks, a full download) and hashing through WISP vs native
@@ -587,7 +590,9 @@ so there is no separate mode to pick. What differs:
 [CONTRIBUTING.md](CONTRIBUTING.md) covers setup, the project's rules, recipes for common changes and which tests to run.
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how a game becomes a web page and where each part lives;
 [docs/LIFTER.md](docs/LIFTER.md) is about finding recompiler bugs (wrong results with no crash);
-[docs/ONLINE.md](docs/ONLINE.md) covers the Steam, EOS, WISP and TLS internals.
+[docs/ONLINE.md](docs/ONLINE.md) covers the Steam, EOS, WISP and TLS internals;
+[docs/RAM.md](docs/RAM.md) is the memory plan and [docs/FPS.md](docs/FPS.md) is the frame-rate guide,
+with their measured results in [docs/PERF-REPORT.md](docs/PERF-REPORT.md).
 
 ## Third-party code
 
