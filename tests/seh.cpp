@@ -1,9 +1,13 @@
 /* MSVC exception paths: SEH (__try/__except, __finally) mixed with C++ try/catch,
    destructors during unwinding, and a second throw that travels past a C++
    frame into an outer _except_handler3 frame (the pattern Shrek 2 hits at
-   startup). Every step goes to stderr so a hang says where it stopped. */
+   startup). Every step goes to stderr so a hang says where it stopped.
+   32-bit only: the runtime unwinds x86 handler chains (fs:[0]); x64 unwinding from .pdata is not implemented, so a
+   64-bit build prints a skip line, as mmx.c does. Run it with `uewtest run seh --x86`. */
 #include <cstdio>
 #include <windows.h>
+
+#if defined(_M_IX86)
 
 #define TRACE(...) do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)
 
@@ -96,3 +100,6 @@ int main()
     TRACE("done, steps %d\n", steps);
     return steps == 5 ? 0 : 1;
 }
+#else
+int main() { puts("seh: 32-bit only"); return 0; }
+#endif
