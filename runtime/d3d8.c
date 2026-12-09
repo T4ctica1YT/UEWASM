@@ -282,15 +282,28 @@ static void d8_d3d_check_ds(CPU* c)
 static void d8_d3d_caps(CPU* c) { fill_caps8(A4); RET(D3D_OK); }
 static void d8_d3d_monitor(CPU* c) { (void)c; RET(0x10001); }
 
+/* an out-parameter slot for a D3D9 object pointer: pointer-sized, because a 64-bit guest's pointers do not fit in 4 bytes */
+static uint64_t ptr_out(void)
+{
+    uint64_t p = g_alloc(8);
+    if (p) STP(p, 0);
+    return p;
+}
+
 /* D3D8 presentation parameters have no MultiSampleQuality: 5 DWORDs, then 8 more */
 static uint64_t pp8_to_pp9(uint64_t p8)
 {
     if (!p8) return 0;
-    uint64_t p9 = g_calloc(56);
+    uint64_t p9 = g_calloc(RT_G32 ? 56 : 64);
     if (!p9) return 0;
     for (int i = 0; i < 5; i++) ST32(p9 + 4ull * i, LD32(p8 + 4ull * i));
-    ST32(p9 + 20, 0);
-    for (int i = 0; i < 8; i++) ST32(p9 + 24ull + 4ull * i, LD32(p8 + 20ull + 4ull * i));
+    ST32(p9 + 20, 0);                                   /* MultiSampleQuality */
+    ST32(p9 + 24, LD32(p8 + 20));                       /* SwapEffect */
+    uint32_t hw8 = 24, hw9 = RT_G32 ? 28 : 32;
+    STP(p9 + hw9, LDP(p8 + hw8));                       /* hDeviceWindow */
+    uint32_t w8 = RT_G32 ? 28 : 32, w9 = RT_G32 ? 32 : 40;   /* Windowed */
+    for (int i = 0; i < 5; i++) ST32(p9 + w9 + 4ull * i, LD32(p8 + w8 + 4ull * i));
+    ST32(p9 + w9 + 20, LD32(p8 + w8 + 20));             /* FullScreen_PresentationInterval */
     return p9;
 }
 
@@ -299,12 +312,12 @@ static void d8_d3d_create(CPU* c)
     uint64_t pp8 = ARG(6), out8 = ARG(7);
     if (!pp8 || !out8) { RET(D3DERR_INVALIDCALL); return; }
     uint64_t pp9 = pp8_to_pp9(pp8);
-    uint64_t out9 = g_alloc(4);
+    uint64_t out9 = ptr_out();
     if (!pp9 || !out9) { g_free(pp9); g_free(out9); RET(0x8007000Eu); return; }
     ST32(out9, 0);
     uint64_t a[6] = { A2, A3, A4, ARG(5), pp9, out9 };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 16, a, 6);
-    uint64_t dev9 = LD32(out9);
+    uint64_t dev9 = LDP(out9);
     if (hr == D3D_OK && dev9) {
         G_dev = d8_wrap(&K_D8Dev, dev9);
         STP(out8, G_dev);
@@ -338,8 +351,8 @@ static void d8_dev_creation(CPU* c)
     if (!A2) { RET(D3DERR_INVALIDCALL); return; }
     ST32(A2, 0);                /* AdapterOrdinal */
     ST32(A2 + 4, 1);            /* D3DDEVTYPE_HAL */
-    ST32(A2 + 8, 0);            /* hFocusWindow */
-    ST32(A2 + 12, 0);           /* BehaviorFlags */
+    STP(A2 + 8, 0);             /* hFocusWindow (pointer-sized) */
+    ST32(A2 + 8 + GP, 0);       /* BehaviorFlags */
     RET(D3D_OK);
 }
 static void d8_dev_cursor(CPU* c) { (void)c; RET(D3D_OK); }
@@ -348,12 +361,12 @@ static void d8_dev_show_cursor(CPU* c) { (void)c; RET(0); }
 
 static void d8_dev_additional(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (A3) STP(A3, 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[2] = { A2, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 13, a, 2);
-    uint64_t sc = LD32(out);
+    uint64_t sc = LDP(out);
     if (hr == D3D_OK && sc) {
         uint64_t o = d8_wrap(&K_D8SC, sc);
         if (A3) STP(A3, o);
@@ -375,12 +388,12 @@ static void d8_dev_present(CPU* c) { (void)c; RET(d9_call(d8_hidden(THIS), 17, N
 static void d8_dev_backbuffer(CPU* c)
 {
     if (!A4) { RET(D3DERR_INVALIDCALL); return; }
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { STP(A4, 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[4] = { 0, A2, A3, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 18, a, 4);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A4, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);
@@ -396,12 +409,12 @@ static void d8_dev_get_gamma(CPU* c) { uint64_t a[2] = { 0, A2 }; RET(d9_call(d8
 
 static void d8_dev_create_texture(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(8)) STP(ARG(8), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[7] = { A2, A3, A4, ARG(5), ARG(6), ARG(7), out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 23, a, 7);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(8), d8_wrap_tex(hidden));
     else STP(ARG(8), 0);
     g_free(out);
@@ -409,12 +422,12 @@ static void d8_dev_create_texture(CPU* c)
 }
 static void d8_dev_create_volume(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(9)) STP(ARG(9), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[8] = { A2, A3, A4, ARG(5), ARG(6), ARG(7), ARG(8), out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 24, a, 8);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(9), d8_wrap(&K_D8Vol, hidden));
     else STP(ARG(9), 0);
     g_free(out);
@@ -422,12 +435,12 @@ static void d8_dev_create_volume(CPU* c)
 }
 static void d8_dev_create_cube(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(7)) STP(ARG(7), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[6] = { A2, A3, A4, ARG(5), ARG(6), out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 25, a, 6);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(7), d8_wrap(&K_D8Cube, hidden));
     else STP(ARG(7), 0);
     g_free(out);
@@ -435,12 +448,12 @@ static void d8_dev_create_cube(CPU* c)
 }
 static void d8_dev_create_vb(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(6)) STP(ARG(6), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[6] = { A2, A3, A4, ARG(5), out, 0 };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 26, a, 6);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(6), d8_wrap(&K_D8VB, hidden));
     else STP(ARG(6), 0);
     g_free(out);
@@ -448,12 +461,12 @@ static void d8_dev_create_vb(CPU* c)
 }
 static void d8_dev_create_ib(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(6)) STP(ARG(6), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[6] = { A2, A3, A4, ARG(5), out, 0 };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 27, a, 6);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(6), d8_wrap(&K_D8IB, hidden));
     else STP(ARG(6), 0);
     g_free(out);
@@ -461,12 +474,12 @@ static void d8_dev_create_ib(CPU* c)
 }
 static void d8_dev_create_rt(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(7)) STP(ARG(7), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[8] = { A2, A3, A4, ARG(5), 0, ARG(6), out, 0 };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 28, a, 8);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(7), d8_wrap_surf(hidden));
     else STP(ARG(7), 0);
     g_free(out);
@@ -474,12 +487,12 @@ static void d8_dev_create_rt(CPU* c)
 }
 static void d8_dev_create_ds(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(6)) STP(ARG(6), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[8] = { A2, A3, A4, ARG(5), 0, 1, out, 0 };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 29, a, 8);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(6), d8_wrap_surf(hidden));
     else STP(ARG(6), 0);
     g_free(out);
@@ -487,12 +500,12 @@ static void d8_dev_create_ds(CPU* c)
 }
 static void d8_dev_create_image(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { if (ARG(5)) STP(ARG(5), 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[5] = { A2, A3, A4, 2, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 36, a, 5);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) STP(ARG(5), d8_wrap_surf(hidden));
     else STP(ARG(5), 0);
     g_free(out);
@@ -531,24 +544,24 @@ static void d8_dev_set_rt(CPU* c)
 }
 static void d8_dev_get_rt(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A2 || !out) { if (A2) STP(A2, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[2] = { 0, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 38, a, 2);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A2, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);
 }
 static void d8_dev_get_ds(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A2 || !out) { if (A2) STP(A2, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[1] = { out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 40, a, 1);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A2, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);
@@ -619,7 +632,7 @@ static uint32_t sb_token(uint64_t o)
 static uint64_t sb_obj(uint32_t token) { return token && token <= 1024 ? G_sb[token - 1] : 0; }
 static uint32_t sb_from_out(uint32_t hr, uint64_t out)
 {
-    uint64_t o = hr == D3D_OK ? LD32(out) : 0;
+    uint64_t o = hr == D3D_OK ? LDP(out) : 0;
     return o ? sb_token(o) : 0;
 }
 static void d8_dev_begin_state(CPU* c) { RET(d9_call(d8_hidden(THIS), 60, NULL, 0)); }
@@ -689,12 +702,12 @@ static uint32_t stage_state(uint32_t ty) { return ty; }
 
 static void d8_dev_get_texture(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A3 || !out) { if (A3) STP(A3, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[2] = { A2, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 64, a, 2);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A3, hr == D3D_OK ? d8_wrap_tex(hidden) : 0);
     g_free(out);
     RET(hr);
@@ -878,13 +891,13 @@ static uint64_t vs8_code(uint64_t fn, const uint8_t* e, const uint8_t* regs, uin
 
 static uint64_t make_decl(CPU* c, const uint8_t* elems)
 {
-    uint64_t ep = g_alloc(64 * 8), o = g_alloc(4);
+    uint64_t ep = g_alloc(64 * 8), o = ptr_out();
     if (!ep || !o) { g_free(ep); g_free(o); return 0; }
     memcpy(G2H(ep), elems, 64 * 8);
     ST32(o, 0);
     uint64_t a[2] = { ep, o };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 86, a, 2);
-    uint64_t h = hr == D3D_OK ? LD32(o) : 0;
+    uint64_t h = hr == D3D_OK ? LDP(o) : 0;
     g_free(ep);
     g_free(o);
     return h;
@@ -910,12 +923,12 @@ static void d8_dev_create_vs(CPU* c)
     if (A3) {
         uint32_t bytes = 0;
         uint64_t code = vs8_code(A3, elems, regs, n, &bytes);
-        uint64_t o = g_alloc(4);
+        uint64_t o = ptr_out();
         if (!code || !o) { g_free(code); g_free(o); if (vdecl) d9_release(vdecl); ST32(out, 0); RET(0x8007000Eu); return; }
         ST32(o, 0);
         uint64_t a[2] = { code, o };
         uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 91, a, 2);
-        hidden = LD32(o);
+        hidden = LDP(o);
         g_free(code);
         g_free(o);
         if (hr != D3D_OK || !hidden) { if (vdecl) d9_release(vdecl); ST32(out, 0); RET(hr ? hr : D3DERR_INVALIDCALL); return; }
@@ -991,12 +1004,12 @@ static void d8_dev_set_stream(CPU* c)
 }
 static void d8_dev_get_stream(CPU* c)
 {
-    uint64_t out = g_alloc(4), stride = g_alloc(4);
+    uint64_t out = ptr_out(), stride = g_alloc(4);
     if (!out || !stride) { g_free(out); g_free(stride); RET(0x8007000Eu); return; }
     ST32(out, 0); ST32(stride, 0);
     uint64_t a[4] = { A2, out, 0, stride };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 101, a, 4);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (A3) STP(A3, hidden ? d8_wrap(&K_D8VB, hidden) : 0);
     if (A4) ST32(A4, LD32(stride));
     g_free(out); g_free(stride);
@@ -1012,12 +1025,12 @@ static void d8_dev_set_indices(CPU* c)
 }
 static void d8_dev_get_indices(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A2 || !out) { if (A2) STP(A2, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[1] = { out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 105, a, 1);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A2, hidden ? d8_wrap(&K_D8IB, hidden) : 0);
     if (A3) ST32(A3, G_ib_base);
     g_free(out);
@@ -1027,12 +1040,12 @@ static void d8_dev_get_indices(CPU* c)
 static void d8_dev_create_ps(CPU* c)
 {
     if (!A3) { RET(D3DERR_INVALIDCALL); return; }
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!out) { ST32(A3, 0); RET(0x8007000Eu); return; }
     ST32(out, 0);
     uint64_t a[2] = { A2, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 106, a, 2);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     if (hr == D3D_OK && hidden) {
         uint32_t h = new_sh(2, hidden);
         ST32(A3, h);
@@ -1097,24 +1110,24 @@ static void d8_tex_level_desc(CPU* c)
 }
 static void d8_tex_surface(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A3 || !out) { if (A3) STP(A3, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[2] = { A2, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 18, a, 2);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A3, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);
 }
 static void d8_cube_surface(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A4 || !out) { if (A4) STP(A4, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[3] = { A2, A3, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 18, a, 3);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A4, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);
@@ -1187,12 +1200,12 @@ static void d8_sc_params(CPU* c)
 }
 static void d8_sc_backbuffer(CPU* c)
 {
-    uint64_t out = g_alloc(4);
+    uint64_t out = ptr_out();
     if (!A4 || !out) { if (A4) STP(A4, 0); g_free(out); RET(D3DERR_INVALIDCALL); return; }
     ST32(out, 0);
     uint64_t a[3] = { A2, A3, out };
     uint32_t hr = (uint32_t)d9_call(d8_hidden(THIS), 5, a, 3);
-    uint64_t hidden = LD32(out);
+    uint64_t hidden = LDP(out);
     STP(A4, hr == D3D_OK ? d8_wrap_surf(hidden) : 0);
     g_free(out);
     RET(hr);

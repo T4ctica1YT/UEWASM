@@ -410,7 +410,7 @@ pub fn mic(_args: &[String]) -> bool {
 
 pub fn gfx(args: &[String]) -> bool {
     let has = |k: &str| args.iter().any(|a| a == k);
-    let (d3d8, d3d9, volume, mem64, srgb, debug) = (has("d3d8"), has("d3d9"), has("volume"), has("mem64"), has("srgb"), has("debug"));
+    let (d3d8, d3d9, volume, mem64, srgb, debug, x64) = (has("d3d8"), has("d3d9"), has("volume"), has("mem64"), has("srgb"), has("debug"), has("x64"));
     // gamma (with d3d8): ?gamma=1 applies the dark ramp the test sets, so the checked pixels come out a quarter as bright
     let gamma = has("gamma");
     if gamma && !d3d8 {
@@ -419,9 +419,13 @@ pub fn gfx(args: &[String]) -> bool {
     if d3d8 && (d3d9 || volume) {
         die("gfx: d3d8 cannot be combined with d3d9 or volume");
     }
-    let out_dir = bin_dir(if d3d8 { "gfx8" } else if d3d9 { "gfx9" } else if volume { "gfxvol" } else { "gfx" });
+    if x64 && !d3d8 {
+        die("gfx: x64 is only supported for the d3d8 test (Windows has no 64-bit d3d8.dll)");
+    }
+    let out_dir = bin_dir(if d3d8 { if x64 { "gfx8_64" } else { "gfx8" } } else if d3d9 { "gfx9" } else if volume { "gfxvol" } else { "gfx" });
     let name = if d3d8 { "triangle8" } else if d3d9 { "triangle9" } else if volume { "volume" } else { "triangle" };
-    let env = msvc(if d3d8 || d3d9 { "x86" } else { "x64" });
+    let env = msvc(if x64 { "x64" } else if d3d8 || d3d9 { "x86" } else { "x64" });
+    let mem64 = mem64 || x64;
     let sm = if d3d9 { "3_0" } else { "5_0" };
     if !d3d8 {
         let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
@@ -446,13 +450,20 @@ pub fn gfx(args: &[String]) -> bool {
                format!("/Fo:{}\\", out_dir.display()), util::ps(&tests_dir().join(format!("gfx/{name}.cpp")))], &out_dir);
     // srgb: the same scene on an sRGB back buffer, which must reach the screen gamma-encoded like on Windows
     let extra: Vec<&str> = if srgb { vec!["srgb"] } else { vec![] };
-    let r = run(Command::new(&exe).args(&extra).current_dir(&out_dir), T600).stdout;
+    // a 64-bit Windows has no d3d8.dll: the x64 build is only a guest, run through the HLE directly
+    let r = if x64 { None } else { Some(run(Command::new(&exe).args(&extra).current_dir(&out_dir), T600).stdout) };
     let out = out_dir.join("recomp");
     recompile(&exe, &out, if mem64 { 5120 } else { 256 }, &[]);
     let nat = native(&out, mem64);
     let got = run(Command::new(&nat).arg("--image").arg(out.join("image.bin")).arg("--root").arg(&out_dir).arg("--exe").arg(format!("{name}.exe")).args(&extra), T600);
-    println!("original: {}", r.trim().replace('\n', " | "));
-    println!("native  : {} {}", got.stdout.trim().replace('\n', " | "), if clean(&got.stdout) == clean(&r) { "MATCH" } else { "DIFF" });
+    if let Some(r) = &r {
+        println!("original: {}", r.trim().replace('\n', " | "));
+        println!("native  : {} {}", got.stdout.trim().replace('\n', " | "), if clean(&got.stdout) == clean(r) { "MATCH" } else { "DIFF" });
+    } else {
+        let ok = got.code == 0 && got.stdout.contains("draw ok") && got.stdout.contains("present ok");
+        println!("original: skipped (no 64-bit d3d8.dll on Windows)");
+        println!("native  : {} {}", got.stdout.trim().replace('\n', " | "), if ok { "OK" } else { "FAIL" });
+    }
     if !got.stderr.trim().is_empty() {
         println!("    {}", got.stderr.trim().chars().take(800).collect::<String>());
     }
@@ -492,7 +503,9 @@ pub fn gfx(args: &[String]) -> bool {
     let want = if srgb { (63, 89, 149) } else if gamma { (3, 6, 19) } else { (13, 25, 76) };
     println!("corner pixel {corner:?} (expect about {want:?} clear colour)");
     println!("center pixel {center:?} (expect a mix of red/green/blue from the triangle)");
-    let mut ok = near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > if gamma { 10 } else { 40 };
+    // for the 64-bit D3D8 guest the native line above is the bitness check: a failed native run fails the suite
+    let native_ok = r.is_some() || (got.code == 0 && got.stdout.contains("draw ok") && got.stdout.contains("present ok"));
+    let mut ok = native_ok && near(corner, want, 12) && center != corner && center.0.max(center.1).max(center.2) > if gamma { 10 } else { 40 };
     if d3d8 {
         // the fixed-function point list: one 40-pixel yellow XYZRHW point at (560, 60), expanded on the CPU
         let point = px(560, 60);
