@@ -16,7 +16,7 @@ use settings::Settings;
 
 const RENDERERS: &[(&str, &str)] = &[("WebGPU (recommended)", "webgpu"), ("WebGL 2 (works everywhere)", "webgl2")];
 const THREADS: &[(&str, &str)] = &[("Cooperative (no special hosting)", "coop"), ("Real threads (several cores; WebGPU, https or localhost)", "real")];
-const OPTS: &[(&str, &str)] = &[("Balanced (-O2)", "-O2"), ("Fastest code (-O3, slower build)", "-O3"), ("Smallest download (-Os)", "-Os")];
+const OPTS: &[(&str, &str)] = &[("Balanced (-O2)", "-O2"), ("Fastest code (-O3, slower build)", "-O3"), ("Smallest download (-Os)", "-Os"), ("Smallest code (-Oz, slowest)", "-Oz")];
 const QUALITY: &[(&str, &str)] = &[("Game's own setting", "game"), ("Low (fastest here)", "low"), ("Medium", "medium"), ("High", "high"), ("Epic", "epic")];
 const EOS: &[(&str, &str)] = &[("Stand-in in the page (offline sign-in, local lobbies)", "standin"), ("Real EOS SDK (Epic's servers, through WISP)", "real")];
 const EPICS: &[(&str, &str)] = &[("Automatic (Epic launcher installs with the real EOS SDK)", "auto"), ("Player's Epic account (sign in on epicgames.com)", "account"), ("Off", "off")];
