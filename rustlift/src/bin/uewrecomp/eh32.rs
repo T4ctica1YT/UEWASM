@@ -87,7 +87,11 @@ pub fn analyze(img: &[u8], base: u64, sections: &[(u32, u32, bool)]) -> (BTreeMa
         if thunks.contains(&t) {
             return true;
         }
-        let Some(o) = t.checked_sub(base).map(|o| o as usize) else { return false };
+        let Some(mut o) = t.checked_sub(base).map(|o| o as usize) else { return false };
+        /* the thunk is aligned, so the /GS prelude may sit behind a few nops (2 in the GO.GO/test builds) */
+        while o + 4 <= img.len() && img[o] == 0x90 {
+            o += 1;
+        }
         if img.get(o..o + 4) != Some(&[0x8B, 0x54, 0x24, 0x08]) {
             return false;
         }

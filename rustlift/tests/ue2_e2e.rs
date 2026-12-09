@@ -38,6 +38,32 @@ fn output(cmd: &mut Command) -> std::process::Output {
 }
 
 #[test]
+fn synthetic_64_bit_install_with_only_the_d3d8_renderer_selects_it() {
+    let root = temp_dir("install64");
+    std::fs::create_dir_all(root.join("System")).unwrap();
+    std::fs::create_dir_all(root.join("Maps")).unwrap();
+    let exe = root.join("System/game.exe");
+    write_pe(&exe, 0x8664);
+    write_package(&root.join("System/Engine.u"), 118);
+    write_package(&root.join("System/D3DDrv.u"), 118);
+    std::fs::write(root.join("System/game.ini"),
+                   b"[Engine.Engine]\r\nRenderDevice=OpenGLDrv.OpenGLRenderDevice\r\n").unwrap();
+
+    let profile = uewlift::ue2::ue2_profile(&exe).expect("64-bit UE2 install was not detected");
+    assert_eq!(profile.bits, 64);
+    assert_eq!(profile.renderer, uewlift::ue2::Ue2Renderer::D3D8);
+    let build = temp_dir("build64");
+    uewlift::ue2::ue2_compat_files(&root, &build, &profile, &mut |_| {}).unwrap();
+    let patched = std::fs::read(build.join("ue2/System/game.ini")).unwrap();
+    assert!(patched.windows(b"RenderDevice=D3DDrv.D3DRenderDevice".len())
+        .any(|w| w == b"RenderDevice=D3DDrv.D3DRenderDevice"));
+    assert!(patched.windows(b"UseNPatches=False".len()).any(|w| w == b"UseNPatches=False"));
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&build);
+}
+
+#[test]
 fn synthetic_ue2_install_is_patched_and_packaged_from_its_install_root() {
     // Keep the install and the web output under separate temp roots: uewpack deliberately excludes files under the
     // web directory's parent, because a real build output often lives beside the game install.

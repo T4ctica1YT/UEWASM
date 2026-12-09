@@ -55,6 +55,9 @@ pub fn reg_info(r: Register) -> Option<(char, u32, u32)> {
     for (i, x) in G8.iter().enumerate() { if *x == r { return Some(('g', i as u32, 1)); } }
     for (i, x) in [AH, CH, DH, BH].iter().enumerate() { if *x == r { return Some(('h', i as u32, 1)); } }
     let n = r as u32;
+    /* MMX: the game's copy loops use movq on mm0-7. The registers alias the x87 stack on real hardware; nothing here
+       keeps x87 state in them, so the low 64 bits of the matching XMM slot serve as scratch */
+    if n >= MM0 as u32 && n <= MM7 as u32 { return Some(('x', n - MM0 as u32, 8)); }
     if n >= XMM0 as u32 && n <= XMM15 as u32 { return Some(('x', n - XMM0 as u32, 16)); }
     if n >= YMM0 as u32 && n <= YMM15 as u32 { return Some(('y', n - YMM0 as u32, 32)); }
     Option::None

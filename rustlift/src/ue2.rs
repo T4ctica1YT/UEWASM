@@ -3,9 +3,23 @@
 
 use std::path::{Path, PathBuf};
 
-/// The renderer settings the fixed-function path needs, in the order they are written into the INI.
+/// The renderer settings the fixed-function path needs, in the order they are written into the INI. D3D8 also needs
+/// N-patches off: the web device does not tessellate RT patches, and UE2 defaults the option off anyway.
 const DRIVER_KEYS: [(&str, &str); 3] =
     [("UseHardwareTL", "True"), ("UseHardwareVS", "False"), ("MaxPixelShaderVersion", "0")];
+const DRIVER_KEYS_D3D8: [(&str, &str); 4] = [
+    ("UseHardwareTL", "True"),
+    ("UseHardwareVS", "False"),
+    ("MaxPixelShaderVersion", "0"),
+    ("UseNPatches", "False"),
+];
+
+fn driver_keys(renderer: Ue2Renderer) -> &'static [(&'static str, &'static str)] {
+    match renderer {
+        Ue2Renderer::D3D8 => &DRIVER_KEYS_D3D8,
+        Ue2Renderer::D3D9 => &DRIVER_KEYS,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ue2Renderer {
@@ -109,9 +123,10 @@ fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|w| w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
-/// Find the renderer a UE2 game can use without editing it by hand. A 64-bit game uses D3D9; a 32-bit game uses the
-/// D3D8 compatibility path unless its config selects D3D9 or D3D9 is the only renderer shipped. The INI list is every
-/// System/*.ini that carries an [Engine.Engine] section (the game config, Default.ini and language variants).
+/// Find the renderer a UE2 game can use without editing it by hand. A 64-bit game prefers D3D9 but falls back to the
+/// D3D8 path when that is the renderer it ships; a 32-bit game uses D3D8 unless its config selects D3D9 or D3D9 is the
+/// only renderer shipped. The INI list is every System/*.ini that carries an [Engine.Engine] section (the game config,
+/// Default.ini and language variants).
 pub fn ue2_profile(exe: &Path) -> Option<Ue2Profile> {
     let root = ue2_root(exe)?;
     let system = root.join("System");
@@ -140,7 +155,15 @@ pub fn ue2_profile(exe: &Path) -> Option<Ue2Profile> {
         }
     }
     configs.sort();
-    let renderer = if bits == 64 || (wants9 && !wants8) || (has9 && !has8) {
+    let renderer = if bits == 64 {
+        if has9 {
+            Ue2Renderer::D3D9
+        } else if has8 {
+            Ue2Renderer::D3D8
+        } else {
+            Ue2Renderer::D3D9
+        }
+    } else if (wants9 && !wants8) || (has9 && !has8) {
         Ue2Renderer::D3D9
     } else {
         Ue2Renderer::D3D8
@@ -234,13 +257,18 @@ fn insert_line(out: &mut Vec<IniLine>, body: &[u8], ending: &[u8]) {
     append_line(out, body, ending);
 }
 
-fn append_missing_driver_keys(out: &mut Vec<IniLine>, keys: &mut [bool; 3], ending: &[u8]) {
-    for (i, (key, value)) in DRIVER_KEYS.iter().enumerate() {
+fn append_missing_driver_keys(
+    out: &mut Vec<IniLine>,
+    keys: &mut [bool],
+    list: &[(&str, &str)],
+    ending: &[u8],
+) {
+    for (i, (key, value)) in list.iter().enumerate() {
         if !keys[i] {
             insert_line(out, format!("{key}={value}").as_bytes(), ending);
         }
     }
-    *keys = [false; 3];
+    keys.fill(false);
 }
 
 /// Rewrite a UE2 INI without decoding it: the renderer selection and fixed-function keys are ASCII replacements,
@@ -251,7 +279,8 @@ pub fn patch_ue2_ini_bytes(data: &[u8], renderer: Ue2Renderer) -> Option<Vec<u8>
     let mut out = Vec::new();
     let (mut engine, mut engine_seen, mut engine_render) = (false, false, false);
     let (mut driver, mut driver_seen) = (false, false);
-    let mut driver_keys = [false; 3];
+    let list = driver_keys(renderer);
+    let mut driver_keys = vec![false; list.len()];
 
     for line in lines {
         let body = &line.body;
@@ -260,7 +289,7 @@ pub fn patch_ue2_ini_bytes(data: &[u8], renderer: Ue2Renderer) -> Option<Vec<u8>
                 insert_line(&mut out, format!("RenderDevice={}", renderer.module()).as_bytes(), ending);
             }
             if driver {
-                append_missing_driver_keys(&mut out, &mut driver_keys, ending);
+                append_missing_driver_keys(&mut out, &mut driver_keys, list, ending);
             }
             append_line(&mut out, body, &line.ending);
             engine = eq_ascii(name, b"Engine.Engine");
@@ -276,8 +305,8 @@ pub fn patch_ue2_ini_bytes(data: &[u8], renderer: Ue2Renderer) -> Option<Vec<u8>
         }
         if driver {
             if let Some(key) = ini_key(body) {
-                if let Some(i) = DRIVER_KEYS.iter().position(|(name, _)| eq_ascii(key, name.as_bytes())) {
-                    append_line(&mut out, format!("{}={}", DRIVER_KEYS[i].0, DRIVER_KEYS[i].1).as_bytes(), &line.ending);
+                if let Some(i) = list.iter().position(|(name, _)| eq_ascii(key, name.as_bytes())) {
+                    append_line(&mut out, format!("{}={}", list[i].0, list[i].1).as_bytes(), &line.ending);
                     driver_keys[i] = true;
                     continue;
                 }
@@ -290,7 +319,7 @@ pub fn patch_ue2_ini_bytes(data: &[u8], renderer: Ue2Renderer) -> Option<Vec<u8>
         insert_line(&mut out, format!("RenderDevice={}", renderer.module()).as_bytes(), ending);
     }
     if driver {
-        append_missing_driver_keys(&mut out, &mut driver_keys, ending);
+        append_missing_driver_keys(&mut out, &mut driver_keys, list, ending);
     }
     if !engine_seen {
         return None;
@@ -298,7 +327,7 @@ pub fn patch_ue2_ini_bytes(data: &[u8], renderer: Ue2Renderer) -> Option<Vec<u8>
     if !driver_seen {
         insert_line(&mut out, b"", ending);
         insert_line(&mut out, format!("[{}]", renderer.module()).as_bytes(), ending);
-        for (key, value) in DRIVER_KEYS {
+        for (key, value) in list {
             insert_line(&mut out, format!("{key}={value}").as_bytes(), ending);
         }
     }
@@ -357,6 +386,7 @@ mod tests {
         assert!(out.contains("CacheSizeMegs=32"));
         assert!(out.contains("Paths=..\\System\\*.u"));
         assert!(out.contains("[D3DDrv.D3DRenderDevice]\r\nUseHardwareTL=True\r\nUseHardwareVS=False\r\nMaxPixelShaderVersion=0"));
+        assert!(out.contains("UseNPatches=False"));
         assert!(!out.contains("OpenGLRenderDevice"));
     }
 
@@ -369,6 +399,7 @@ mod tests {
         assert!(out.contains("MaxPixelShaderVersion=0"));
         assert!(out.contains("UseHardwareTL=True"));
         assert!(out.contains("DetailTextures=True"));
+        assert!(!out.contains("UseNPatches"));
         assert_eq!(out.matches("[D3D9Drv.D3D9RenderDevice]").count(), 1);
     }
 
@@ -445,6 +476,17 @@ mod tests {
         let p = ue2_profile(&exe).expect("UE2 install");
         assert_eq!(p.bits, 64);
         assert_eq!(p.renderer, Ue2Renderer::D3D9);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ue2_64_bit_falls_back_to_d3d8_when_it_is_the_only_renderer() {
+        let root = std::env::temp_dir().join(format!("uewasm-ue2-test64-8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe = make_install(&root, 0x8664, &[("game.ini", b"[Engine.Engine]\nRenderDevice=D3DDrv.D3DRenderDevice\n")]);
+        let p = ue2_profile(&exe).expect("UE2 install");
+        assert_eq!(p.bits, 64);
+        assert_eq!(p.renderer, Ue2Renderer::D3D8);
         let _ = std::fs::remove_dir_all(&root);
     }
 
