@@ -665,6 +665,20 @@ void rt_lock_report(void)
 #define THUNK_LOCKS(k) 1
 #endif
 static const FnEntry* movs_tail(CPU* c, uint64_t t);
+/* what an unknown call target looks like, so the log says which failure it is (the three causes need different fixes) */
+static void trap_classify(uint64_t t)
+{
+    if (t < 0x10000) { host_log("[trap] target is null or an ordinal: an unresolved import or a missing function pointer"); return; }
+    if (t >= IMAGE_LO && t < IMAGE_HI) {
+        const FnEntry* best = NULL;
+        for (uint64_t a = t; a > t - 4096 && a >= IMAGE_LO && !best; a--) best = find_fn(a);
+        host_log("[trap] target is inside the image but not a function start (nearest start %llx, %llu bytes before): a jump into a funclet or a lifting gap",
+                 (unsigned long long)(best ? best->addr : 0), (unsigned long long)(best ? t - best->addr : 0));
+        return;
+    }
+    if (t >> 47) host_log("[trap] target is outside the 47-bit address space: most likely an encoded pointer (cookie XOR/rotate) decoded without its state set up");
+    else host_log("[trap] target is outside the image and every stub: freed or corrupt memory, or a vtable read from the wrong object");
+}
 void rt_call(CPU* c, uint64_t t)
 {
     STACK_CHECK(c, t);
@@ -718,6 +732,7 @@ void rt_call(CPU* c, uint64_t t)
     if (!f) f = movs_tail(c, t);
     if (!f) {
         host_log("[trap] call to %llx from %llx (thread %u)", (unsigned long long)t, (unsigned long long)LDP(R(4)), sched_current_id());
+        trap_classify(t);
         /* a background thread that jumps into the void (a corrupt callback in telemetry, say) ends alone, as an
            unhandled fault there would, instead of taking the game down */
         if (!sched_is_main()) { host_log("[trap] thread %u ended", sched_current_id()); sched_exit_current(c, 0xC0000005); return; }
