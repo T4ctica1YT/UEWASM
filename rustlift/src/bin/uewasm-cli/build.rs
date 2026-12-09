@@ -275,6 +275,8 @@ pub fn mem64_defines(out: &Path) -> Vec<String> {
 
 pub struct Wasm {
     pub opt: String,
+    /// thin LTO across the lifted code and the runtime (experimental: a much longer build)
+    pub lto: bool,
     pub mem_mb: Option<u64>,
     pub embed: bool,
     pub node_fs: bool,
@@ -316,7 +318,7 @@ pub struct Wasm {
 
 impl Default for Wasm {
     fn default() -> Wasm {
-        Wasm { opt: s("-O2"), mem_mb: None, embed: true, node_fs: false, threads: s("coop"), renderer: s("webgpu"), game_root: None, exe_rel: None,
+        Wasm { opt: s("-O2"), lto: false, mem_mb: None, embed: true, node_fs: false, threads: s("coop"), renderer: s("webgpu"), game_root: None, exe_rel: None,
             title: None, size: Some((1280, 720)), part_mb: 16, compress: false, names: false, video_height: 0, video_mode: s("fast"), wasm_opt: false,
             game_args: None, quality: s("game"), simd: true, show_fps: false, async_shaders: true, debug_panel: true, backend: None, placeholders: false,
             aes_key: None, mem_limit_gb: 8.0, single_file: false, web_name: s("web"), mem64: false, steam: s("webworks"),
@@ -352,7 +354,7 @@ pub fn build_wasm(out: &Path, o: &Wasm, log: Log, progress: Progress) -> Res<Pat
         "out": ps(out), "runtime": ps(&runtime_dir()), "emcc": ps(&em.emcc), "opt": o.opt, "simd": o.simd, "renderer": o.renderer, "threads": o.threads,
         "env": envmap, "mem64": o.mem64, "mem64_defines": if o.mem64 { mem64_defines(out) } else { vec![] },
         // developer hooks: UEW_LTO=thin, UEW_EXTRA_CFLAGS (e.g. -DUEW_STORE_CHECK), UEW_TIMES=<file>
-        "lto": var("UEW_LTO") == "thin", "extra_cflags": var("UEW_EXTRA_CFLAGS").split_whitespace().collect::<Vec<_>>(),
+        "lto": o.lto || var("UEW_LTO") == "thin", "extra_cflags": var("UEW_EXTRA_CFLAGS").split_whitespace().collect::<Vec<_>>(),
         "times_file": var("UEW_TIMES"), "debug_panel": o.debug_panel, "names": o.names, "wasm_opt": o.wasm_opt,
         "web_name": o.web_name, "game_files": o.game_root.is_some(), "backend_script": backend.map_or("", |b| b.0),
         "node_fs": o.node_fs, "embed": o.embed && o.game_root.is_none(), "compile_jobs": plan.compile_jobs, "budget_mb": plan.budget_mb}), log, progress)?;

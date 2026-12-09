@@ -11,7 +11,7 @@ mod webtest;
 mod zip;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,6 +88,9 @@ enum Cmd {
         /// JavaScript run in the page before it loads (seed storage, stub an API)
         #[arg(long, default_value = "")]
         init: String,
+        /// an earlier report.json from the same build: prints what changed (fps, memory, load time, hitches)
+        #[arg(long)]
+        baseline: Option<PathBuf>,
     },
     /// check the toolchain
     Doctor {
@@ -188,8 +191,12 @@ struct Recomp {
     /// where the Emscripten SDK is (default: the app's choice, EMSDK, or %USERPROFILE%\emsdk)
     #[arg(long)]
     emsdk: Option<String>,
-    #[arg(long, default_value = "-O2", value_parser = ["-O2", "-O3", "-Os"], allow_hyphen_values = true)]
+    /// speed vs download size: -O2 (default), -O3, -Os, -Oz (smallest and slowest)
+    #[arg(long, default_value = "-O2", value_parser = ["-O2", "-O3", "-Os", "-Oz"], allow_hyphen_values = true)]
     opt: String,
+    /// thin LTO across the lifted code and the runtime (experimental: a much longer build)
+    #[arg(long)]
+    lto: bool,
     /// guest memory (up to ~3584 for a normal build; more turns on --mem64)
     #[arg(long, default_value_t = 3072)]
     mem_mb: u64,
@@ -277,7 +284,7 @@ struct Recomp {
     /// leave out the UEWASM debug panel toggle (\ or Insert in game)
     #[arg(long)]
     no_debug_panel: bool,
-    /// run Binaryen on the linked module: ~10% smaller, needs ~20x its size in RAM
+    /// run Binaryen on the linked module: ~5% smaller on a UE2 build here, needs ~20x its size in RAM
     #[arg(long)]
     wasm_opt: bool,
     /// re-encode game videos taller than this (e.g. 720); 0 keeps them
@@ -395,8 +402,8 @@ fn recomp(mut a: Recomp) {
                                                    "WebGL 2 only (smaller, works in every modern browser)"]);
         a.threads = ask("threads", a.threads, &["Cooperative: all game threads share one core, no special hosting needed",
                                                 "Real threads: game threads on several cores (WebGPU only; needs https or localhost, isolation set up automatically)"]);
-        let opts = ["-O2", "-O3", "-Os"];
-        let i = choose("opt", &opts, &["Balanced build time and speed", "Fastest code, slower build", "Smallest download"],
+        let opts = ["-O2", "-O3", "-Os", "-Oz"];
+        let i = choose("opt", &opts, &["Balanced build time and speed", "Fastest code, slower build", "Smaller download", "Smallest download, slowest code"],
                        opts.iter().position(|o| *o == a.opt).unwrap_or(0));
         a.opt = opts[i].into();
     }
@@ -482,7 +489,7 @@ fn recomp(mut a: Recomp) {
             show_fps: a.fps, async_shaders: !a.sync_shaders, debug_panel: !a.no_debug_panel, backend: a.backend.map(name), placeholders: a.placeholders,
             aes_key: aes, mem_limit_gb: a.mem_limit_gb, steam: name(a.steam), webworks_url: a.relay_url.clone().unwrap_or(a.webworks_url.clone()),
             relay: a.relay, wisp: a.wisp, wisp_url: a.wisp_url.clone(), steam_wisp, single_file: a.single_file, quality: name(a.quality),
-            names: a.names, mem64: a.mem64, game_args, epic: name(a.epic), eos_real: a.eos == Eos::Real, ..Default::default()
+            names: a.names, lto: a.lto, mem64: a.mem64, game_args, epic: name(a.epic), eos_real: a.eos == Eos::Real, ..Default::default()
         };
         let web = build::build_wasm(&out, &o, &mut log, &mut prog).unwrap_or_else(|e| die(e));
         println!("web build ready in {} (upload the whole folder; test it with: uewasm-cli test {})", web.display(), web.display());
@@ -574,9 +581,15 @@ fn main() {
             }
             run_child(c)
         }
-        Cmd::Test { build, seconds, report, query, press, init } => {
+        Cmd::Test { build, seconds, report, query, press, init, baseline } => {
             let r = webtest::run(&build, seconds, report.as_deref(), &query, &press, &init).unwrap_or_else(|e| die(e));
             println!("{}", webtest::summary(&r));
+            if let Some(b) = baseline {
+                match std::fs::read_to_string(&b).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+                    Some(base) => println!("{}", webtest::compare(&base, &r)),
+                    None => eprintln!("--baseline {}: not a report.json", b.display()),
+                }
+            }
             std::process::exit(if r["passed"].as_bool() == Some(true) { 0 } else { 1 });
         }
         Cmd::Doctor { emsdk, json: as_json, native, wasm_opt, videos } => {

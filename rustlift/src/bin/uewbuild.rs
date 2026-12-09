@@ -363,12 +363,16 @@ fn compile(j: &Value) {
         link.push("-msimd128".into());
     }
     link.extend([format!("@{}", orsp.display()), "-o".into(), web.join("game.js").to_string_lossy().into_owned()]);
-    link.extend(["-sALLOW_MEMORY_GROWTH=1".into(), "-sINITIAL_MEMORY=64MB".into(), format!("-sMAXIMUM_MEMORY={}", if mem64 { "16GB" } else { "4GB" })]);
+    /* UEW_INITIAL_MEMORY overrides the starting wasm memory for a run (default 64 MB; it grows on demand) */
+    let init_mem = std::env::var("UEW_INITIAL_MEMORY").unwrap_or_else(|_| "64MB".into());
+    link.extend(["-sALLOW_MEMORY_GROWTH=1".into(), format!("-sINITIAL_MEMORY={}", init_mem), format!("-sMAXIMUM_MEMORY={}", if mem64 { "16GB" } else { "4GB" })]);
     if mem64 {
         link.push("-sMEMORY64=1".into());
     }
     let env_flag = if mt { "-sENVIRONMENT=web,worker,node" } else { "-sENVIRONMENT=web,node" };
-    link.extend(["-sSTACK_SIZE=16MB", env_flag, "-sEXIT_RUNTIME=1", "-sMODULARIZE=0", "-sINVOKE_RUN=1"].iter().map(|s| s.to_string()));
+    /* deep guest recursion (a script VM re-entering itself) can need more than the default; UEW_STACK overrides it for a run */
+    let stack = std::env::var("UEW_STACK").unwrap_or_else(|_| "16MB".into());
+    link.extend([format!("-sSTACK_SIZE={}", stack), env_flag.to_string(), "-sEXIT_RUNTIME=1".into(), "-sMODULARIZE=0".into(), "-sINVOKE_RUN=1".into()]);
     link.extend(PORTS.iter().map(|s| s.to_string()));
     link.extend(
         ["-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2", "-sSUPPORT_LONGJMP=wasm", "-sJSPI", "-sJSPI_EXPORTS=['uew_ctx_start']"].iter().map(|s| s.to_string()),
