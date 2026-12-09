@@ -399,8 +399,8 @@ void rt_cas_miss(CPU* c);
 #define BACKEDGE() ((void)0)
 #else
 extern int rt_loop_budget;
-void rt_backedge(CPU* c);
-#define BACKEDGE() (--rt_loop_budget < 0 ? rt_backedge(c) : (void)0)
+void rt_backedge(CPU* c, const char* fn);
+#define BACKEDGE() (--rt_loop_budget < 0 ? rt_backedge(c, __func__) : (void)0)
 #endif
 void rt_xgetbv(CPU* c);
 uint64_t rt_crc32(uint64_t crc, uint64_t v, int bytes);

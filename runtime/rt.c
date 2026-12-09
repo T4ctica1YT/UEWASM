@@ -1,6 +1,7 @@
 #include "rt.h"
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include <emscripten/stack.h>
 #endif
 #if defined(_WIN32) && defined(UEW_STACKCHECK)
 #include <windows.h>
@@ -663,6 +664,7 @@ void rt_lock_report(void)
 #else
 #define THUNK_LOCKS(k) 1
 #endif
+static const FnEntry* movs_tail(CPU* c, uint64_t t);
 void rt_call(CPU* c, uint64_t t)
 {
     STACK_CHECK(c, t);
@@ -713,6 +715,7 @@ void rt_call(CPU* c, uint64_t t)
     }
     const FnEntry* f = find_fn(t);
     if (!f && RT_G32) sj_jump32(c, t);
+    if (!f) f = movs_tail(c, t);
     if (!f) {
         host_log("[trap] call to %llx from %llx (thread %u)", (unsigned long long)t, (unsigned long long)LDP(R(4)), sched_current_id());
         /* a background thread that jumps into the void (a corrupt callback in telemetry, say) ends alone, as an
@@ -754,6 +757,25 @@ static GuestFn lookup_fn(uint64_t t)
 }
 
 static void eh_check(CPU* c, uint64_t target);
+
+/* MSVC writes memcpy's tail as a run of one-byte `movsd`/`movsb`s and jumps into it, picking the entry from the copy
+   size (Shrek 2: `add ecx,10906264h; jmp ecx` lands on 10906255, a byte in a run of movsd). Copy what the run covers,
+   then carry on in the block that follows it. */
+static const FnEntry* movs_tail(CPU* c, uint64_t t)
+{
+    if (!RT_G32 || t < IMAGE_LO || t >= IMAGE_HI) return NULL;
+    uint8_t op = *(const uint8_t*)G2H(t);
+    int n = op == 0xA5 ? 4 : op == 0xA4 ? 1 : 0;
+    if (!n) return NULL;
+    uint64_t e = t;
+    while (e < IMAGE_HI && *(const uint8_t*)G2H(e) == op) e++;
+    const FnEntry* f = find_fn(e);
+    if (!f) return NULL;
+    /* one copy per byte of the run (rep counts R(1), which holds the jump target here) */
+    while (t++ < e) rt_movs(c, n, 0);
+    return f;
+}
+
 GuestFn rt_jump_fn(CPU* c, uint64_t t)
 {
     STACK_CHECK(c, t);
@@ -796,6 +818,17 @@ void rt_call_ic(CPU* c, uint64_t t, IC* ic)
         /* every 96 nested indirect calls the chain moves to a fresh host stack (sched_call_deep): recursions through
            virtual calls, such as UE2 loading a class's long chain of fields, outgrow a browser's WebAssembly stack */
         if (!(++c->ic_depth % 96) && sched_call_deep(c, t)) { c->ic_depth--; return; }
+        if ((uint32_t)t == 0x10c06ebd) {
+            static int dbg = -1, n;
+            if (dbg < 0) dbg = host_query_flag("sehdebug");
+            if (dbg && n++ < 24) host_log("[seh]     handler3 from %x record %x frame %x", (unsigned)LD32(R(4)),
+                                          (unsigned)LD32(R(4) + 4), (unsigned)LD32(R(4) + 8));
+        }
+        if ((uint32_t)t == 0x10c1b13a || (uint32_t)t == 0x10c1b17d) {
+            static unsigned n1, n2;
+            unsigned* n = (uint32_t)t == 0x10c1b13a ? &n1 : &n2;
+            if (++*n % 200000 == 0) host_log("[seh]   %x ran %u times", (unsigned)t, *n);
+        }
         f(c);
         c->ic_depth--;
         return;
@@ -960,6 +993,22 @@ void rt_trap(CPU* c, uint64_t pc, const char* what)
              (unsigned long long)R(4), (unsigned long long)R(0), (unsigned long long)R(1));
     host_log("[trap] rdx=%llx rbx=%llx rbp=%llx rsi=%llx rdi=%llx", (unsigned long long)R(2), (unsigned long long)R(3),
              (unsigned long long)R(5), (unsigned long long)R(6), (unsigned long long)R(7));
+    {
+        char buf[1600];
+        int n = 0;
+        for (int i = 0; i < 24; i++) n += snprintf(buf + n, sizeof buf - (size_t)n, " %x", (unsigned)LD32(R(4) + 4ull * i));
+        host_log("[trap] stack dwords:%s", buf);
+        n = 0;
+        uint64_t bp = R(5);
+        for (int i = 0; i < 10; i++) {
+            if (bp < 16 || bp + 2 * GP >= MEM_SIZE) break;
+            uint64_t nx = LDP(bp), ra = LDP(bp + GP);
+            n += snprintf(buf + n, sizeof buf - (size_t)n, " %llx", (unsigned long long)ra);
+            if (nx <= bp) break;
+            bp = nx;
+        }
+        host_log("[trap] frames:%s", buf);
+    }
 #ifdef _MSC_VER
     void* fr[24];
     char buf[24 * 12];
@@ -1488,6 +1537,83 @@ int rt_module_started(uint64_t base)
     return 1;
 }
 
+/* The exe skips its own onexit-table setup when it finds ucrtbase, expecting that DLL's DllMain to have run.
+   The image carries ucrtbase's code but not a callable DllMain entry, so initialize its table here: the shutdown
+   path loads the table just before calling _execute_onexit_table. Without this the zeroed table decodes as
+   encoded null and _recalloc receives that as an array address. */
+static void init_dll_onexit(CPU* c)
+{
+    const ModuleInfo* m = rt_find_module("ucrtbase.dll");
+    if (!m) return;
+    uint64_t exec = rt_get_export_named(m->base, "_execute_onexit_table");
+    if (!exec) exec = rt_get_export(m->base, (const char*)(uintptr_t)237);
+    uint64_t init = rt_get_export_named(m->base, "_initialize_onexit_table");
+    if (!init) init = rt_get_export(m->base, (const char*)(uintptr_t)375);
+    if (!exec || !init) return;
+    /* Locate the shutdown path by the call it makes to _execute_onexit_table. Just before the call it loads the
+       encoded cookie, the encoded optional lock callback and the address of the table, so all three globals can
+       be recovered without hard-coded addresses: the callback slot is normally encoded null, and left zero it
+       decodes to the invalid-function sentinel at shutdown. */
+    uint8_t* code = G2H(m->base);
+    uint64_t table = 0, lock_addr = 0, cookie = 0;
+    for (uint64_t i = 0; i + 5 < m->size && !table; i++) {
+        if (code[i] != 0xE8) continue;
+        int32_t rel;
+        memcpy(&rel, code + i + 1, sizeof rel);
+        if (m->base + i + 5 + (int64_t)rel != exec) continue;
+        for (int j = (int)i - 1; j >= 0 && j >= (int)i - 48; j--) {
+            int32_t disp;
+            if (code[j] == 0x48 && code[j + 1] == 0x8D && code[j + 2] == 0x0D) {
+                memcpy(&disp, code + j + 3, sizeof disp);
+                table = m->base + (uint64_t)j + 7 + (int64_t)disp;
+            } else if (code[j] == 0x48 && code[j + 1] == 0x8B && code[j + 2] == 0x15) {
+                memcpy(&disp, code + j + 3, sizeof disp);
+                lock_addr = m->base + (uint64_t)j + 7 + (int64_t)disp;
+            } else if (code[j] == 0x48 && code[j + 1] == 0x8B && code[j + 2] == 0x05) {
+                memcpy(&disp, code + j + 3, sizeof disp);
+                cookie = m->base + (uint64_t)j + 7 + (int64_t)disp;
+            }
+        }
+    }
+    if (!table) return;
+    if (cookie && lock_addr) {
+        uint64_t ck = LD64(cookie);
+        if (ck && LD64(lock_addr) == 0) ST64(lock_addr, ck);
+    }
+    { uint64_t a[1] = { table }; rt_invoke(c, init, 1, a); }
+    /* ucrtbase's DllMain also sets up the stdio handle table. Guest printf asks _isatty on stdout, and with
+       _nhandle still zero that reports an invalid parameter and invokes Watson. Point the handle table at an
+       empty block so the fd is in range but not a character device; the HLE stdio writer needs nothing else. */
+    uint64_t isatty = rt_get_export_named(m->base, "_isatty");
+    if (!isatty) isatty = rt_get_export(m->base, (const char*)(uintptr_t)385);
+    if (!isatty) return;
+    uint8_t* p = G2H(isatty);
+    if (p[0] == 0xE9) {
+        int32_t rel;
+        memcpy(&rel, p + 1, sizeof rel);
+        isatty += 5 + (int64_t)rel;
+    }
+    p = G2H(isatty);
+    uint64_t nhandle = 0, pioinfo = 0;
+    for (int i = 0; i < 64; i++) {
+        int32_t disp;
+        if (!nhandle && p[i] == 0x3B && p[i + 1] == 0x0D) {
+            memcpy(&disp, p + i + 2, sizeof disp);
+            nhandle = isatty + (uint64_t)i + 6 + (int64_t)disp;
+        }
+        if (!pioinfo && p[i] == 0x4C && p[i + 1] == 0x8D && p[i + 2] == 0x05) {
+            memcpy(&disp, p + i + 3, sizeof disp);
+            pioinfo = isatty + (uint64_t)i + 7 + (int64_t)disp;
+        }
+        if (nhandle && pioinfo) break;
+    }
+    if (nhandle && pioinfo && LD32(nhandle) == 0) {
+        uint64_t block = g_calloc(64 * 0x48);
+        ST32(nhandle, 3);
+        ST64(pioinfo, block);
+    }
+}
+
 /* ucrtbase takes the command line from its own _acmdln and _wcmdln, which its DllMain fills from GetCommandLine. That
    DllMain never runs here (the image has no callable entry for it), so a program built with the DLL CRT saw only its own
    name: argc was 1 and argv[1..] were missing, however many arguments the page passed. __p__acmdln and __p__wcmdln return
@@ -1510,6 +1636,7 @@ static int guest_main(void* arg)
     if (setjmp(exit_jmp) == 0) {
         for (size_t i = 0; i < rt_module_count; i++)
             if (!rt_module_lazy[i]) start_module(c, i);
+        init_dll_onexit(c);
         init_dll_cmdline(c);
         R(4) -= GP;
         STP(R(4), RET_SENTINEL);
@@ -1697,8 +1824,14 @@ static uint64_t seh_area(CPU* c) { return (c->r[4] - 0x1000) & ~15ull; }
 static void seh_dispatcher(CPU* c) { RET(1); }
 
 /* calls handler(record, frame, context, dispatcher context); returns its EXCEPTION_DISPOSITION */
-static uint32_t seh_call(CPU* c, uint64_t area, uint32_t reg, uint64_t rec, uint64_t ctx)
+uint32_t rt_seh_dbg_frame;   /* TEMP: the record of the handler being called, for the spin probe */
+static uint32_t seh_call(CPU* c, uint64_t area, uint32_t reg, uint64_t rec, uint64_t ctx, const char* why)
 {
+    rt_seh_dbg_frame = reg;
+    static int dbg = -1;
+    if (dbg < 0) dbg = host_query_flag("sehdebug");
+    if (dbg) host_log("[seh]     %s calls %x frame %x scopetab %x trylevel %x", why, (unsigned)LD32(reg + 4), reg,
+                      (unsigned)LD32(reg + 8), (unsigned)LD32(reg + 0xc));
     static uint64_t thunk;
     if (!thunk) thunk = rt_dyn_thunk_n(seh_dispatcher, "seh_dispatcher", 0);
     uint64_t save = c->r[4], node = area + 0x700;
@@ -1730,7 +1863,9 @@ int rt_seh_raise32(CPU* c, uint32_t code, uint32_t flags, uint32_t n, uint64_t a
     /* the chain runs up the stack: anything else is a broken chain, not a handler to call again */
     uint32_t reg = (uint32_t)LD32(c->gsbase), prev = 0;
     for (; seh_frame_ok(c, reg) && reg > prev; prev = reg, reg = (uint32_t)LD32(reg)) {
-        uint32_t d = seh_call(c, area, reg, rec, ctx);
+        if (dbg) host_log("[seh]   calling frame %x handler %x scopetab %x trylevel %x", reg, (unsigned)LD32(reg + 4),
+                          (unsigned)LD32(reg + 8), (unsigned)LD32(reg + 0xc));
+        uint32_t d = seh_call(c, area, reg, rec, ctx, "raise");
         if (dbg) host_log("[seh]   frame %x handler %x -> %u", reg, (unsigned)LD32(reg + 4), d);
         if (d == 0 && !(flags & 1)) { handled = 1; break; }   /* ExceptionContinueExecution */
     }
@@ -1752,7 +1887,7 @@ void rt_seh_unwind32(CPU* c, uint32_t target, uint64_t record, uint32_t ret, uin
     uint32_t reg = (uint32_t)LD32(c->gsbase);
     while (seh_frame_ok(c, reg) && reg != target) {
         uint32_t next = (uint32_t)LD32(reg);
-        seh_call(c, area, reg, rec, ctx);
+        seh_call(c, area, reg, rec, ctx, "unwind");
         ST32(c->gsbase, next);
         if (next <= reg) break;
         reg = next;
@@ -1866,6 +2001,52 @@ void rt_ebp_dump_all(void)
         ebp_dump(hs[i], hs[i]->c, "hist");
     }
 }
+/* TEMP: what each thread has been entering lately: the last 12 names in order, and how many times each name appears
+   in the last 64 entries (a short cycle shows up as two or three names with the same counts) */
+void rt_hist_recent(void)
+{
+    for (int i = 0; i < 64 && hs[i]; i++) {
+        EbpHist* h = hs[i];
+        unsigned n = h->n < 64 ? h->n : 64;
+        const char* d[8]; unsigned c[8]; int nd = 0;
+        char seq[512]; int sl = 0;
+        for (unsigned k = 0; k < n; k++) {
+            const char* fn = h->e[(h->n - n + k) % EH].fn;
+            int j = 0;
+            while (j < nd && d[j] != fn) j++;
+            if (j < nd) c[j]++;
+            else if (nd < 8) { d[nd] = fn; c[nd] = 1; nd++; }
+            if (k + 12 >= n) sl += snprintf(seq + sl, sizeof seq - sl, " %s", fn);
+        }
+        char cnt[400]; int cl = 0;
+        for (int j = 0; j < nd; j++) cl += snprintf(cnt + cl, sizeof cnt - cl, " %s x%u", d[j], c[j]);
+        host_log("[hist] %p last:%s", (void*)h->c, seq);
+        host_log("[hist] %p in %u:%s", (void*)h->c, n, cnt);
+    }
+}
+/* TEMP: the last function entries recorded for each thread, straight (a tail-call cycle keeps esp still, so the
+   region filter in ebp_dump would never show it) */
+static uintptr_t hist_host_max;
+void rt_hist_edge(void) {}
+/* KB of host stack in use, against the shallowest point seen (the outermost frame, not the first one) */
+uint64_t rt_hist_depth(void)
+{
+    uintptr_t here = (uintptr_t)&here;
+    if (here > hist_host_max) hist_host_max = here;
+    return hist_host_max > here ? (uint64_t)((hist_host_max - here) >> 10) : 0;
+}
+void rt_hist_tail(void)
+{
+    for (int i = 0; i < 64 && hs[i]; i++) {
+        EbpHist* h = hs[i];
+        host_log("[hist] state %p, last entries:", (void*)h->c);
+        unsigned n = h->n < 12 ? h->n : 12;
+        for (unsigned j = n; j-- > 0;) {
+            unsigned k = (h->n - 1 - (n - 1 - j)) % EH;
+            host_log("[hist]   -%u %s esp=%x ebp=%x", j, h->e[k].fn, h->e[k].sp, h->e[k].bp);
+        }
+    }
+}
 void rt_ebp_check(CPU* c, const char* fn)
 {
     static uint64_t want = ~0ull;
@@ -1901,5 +2082,44 @@ void rt_ebp_check(CPU* c, const char* fn)
     }
     unsigned k = h->n++ % EH;
     h->e[k].fn = fn; h->e[k].sp = (uint32_t)c->r[4]; h->e[k].bp = (uint32_t)c->r[5];
+    /* TEMP: a deep host stack under the guest's feet (the wasm stack is what overflows): name the frames that got
+       here, so a script recursion shows itself */
+#ifdef __EMSCRIPTEN__
+    {
+        static uintptr_t top;
+        uintptr_t cur = (uintptr_t)emscripten_stack_get_current();
+        if (!top || cur > top) top = cur;
+        if (top > cur && top - cur > (768u << 10)) {
+            static int said;
+            if (said++ < 3) {
+                char b[900]; int bl = 0;
+                for (unsigned k = 48; k-- > 0;) bl += snprintf(b + bl, sizeof b - bl, " %s", h->e[(h->n - 1 - k) % EH].fn);
+                host_log("[deep] %llu KB, last 48:%s", (unsigned long long)((top - cur) >> 10), b);
+            }
+        }
+    }
+#endif
+    /* TEMP: a tight cycle in the last 32 entries, which the ordinary frame loop (a dozen functions) never is */
+    if ((h->n & 255) == 0 && h->n > 256) {
+        const char* d[5]; int nd = 0;
+        unsigned n = 32;
+        for (unsigned k = 0; k < n && nd <= 4; k++) {
+            const char* q = h->e[(h->n - n + k) % EH].fn;
+            int j = 0;
+            while (j < nd && d[j] != q) j++;
+            if (j == nd) { if (nd == 4) { nd = 5; break; } d[nd++] = q; }
+        }
+        if (nd <= 4) {
+            static int said;
+            if (said++ < 30) {
+                char b[600]; int bl = 0;
+                for (unsigned k = 16; k -- > 0;) bl += snprintf(b + bl, sizeof b - bl, " %s", h->e[(h->n - 1 - k) % EH].fn);
+                host_log("[cyc] esp=%x n=%u:%s", (unsigned)c->r[4], h->n, b);
+            }
+        }
+    }
+    /* TEMP: a guest recursion that only makes tail calls leaves the guest stack alone; the host stack is what grows
+       (and what overflows the wasm stack) */
+
 }
 #endif

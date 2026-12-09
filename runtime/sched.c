@@ -437,8 +437,11 @@ void rt_cas_miss(CPU* c)
    ?loopbudget=N switches threads every N back edges instead, ignoring the time slice: small values bring out timing
    bugs (races) that the usual 4 ms slices rarely hit */
 int rt_loop_budget = 1 << 16;
-void rt_backedge(CPU* c)
+void rt_backedge(CPU* c, const char* fn)
 {
+#ifdef UEW_EBPCHECK
+    { extern void rt_hist_edge(void); rt_hist_edge(); }
+#endif
     static int every;
     if (!every) { every = host_query_int("loopbudget"); if (every <= 0) every = -1; }
     if (every > 0) {
@@ -448,6 +451,35 @@ void rt_backedge(CPU* c)
         return;
     }
     rt_loop_budget = 1 << 16;
+    /* TEMP: where is a busy thread looping */
+    static uint64_t last;
+    uint64_t now = host_ticks_ns();
+    if (now - last > 250000000ull) {
+        last = now;
+        extern uint32_t rt_seh_dbg_frame;
+        static const char* lfn; static uint32_t lfr; static int same;
+        uint32_t fr = rt_seh_dbg_frame, st = fr ? LD32(fr + 8) : 0, tl = fr ? LD32(fr + 0xc) : 0;
+        host_log("[spin] %s esp=%x rec=%x scopetab=%x trylevel=%x e0=%x e1=%x e2=%x t=%u", fn,
+            (unsigned)c->r[4], fr, st, tl, st ? LD32(st) : 0, st ? LD32(st + 12) : 0, st ? LD32(st + 24) : 0, sched_current_id());
+#ifdef UEW_EBPCHECK
+        { extern uint64_t rt_hist_depth(void); extern void rt_hist_tail(void);
+          host_log("[spin] host stack %llu KB deep", (unsigned long long)rt_hist_depth()); }
+#endif
+        if (fn == lfn && fr == lfr) same++; else { same = 0; lfn = fn; lfr = fr; }
+
+        /* TEMP: a run that keeps getting deeper is recursing; the ebp chain names the frames */
+        { uint32_t hi = c->gsbase ? (uint32_t)LD32(c->gsbase + 4) : 0, sp = (uint32_t)c->r[4];
+          if (hi > sp && hi - sp > 0x20000) {
+              char b[600]; int n = 0; uint64_t bp = (uint32_t)c->r[5];
+              for (int i = 0; i < 28 && bp > sp && bp + 8 < hi; i++) {
+                  n += snprintf(b + n, sizeof b - n, " %x", (unsigned)LD32(bp + 4));
+                  uint64_t nx = LD32(bp);
+                  if (nx <= bp) break;
+                  bp = nx;
+              }
+              host_log("[deep] esp=%x hi=%x frames:%s", sp, hi, b);
+          } }
+    }
     sched_tick(c);
 }
 CPU* sched_current_cpu(void) { return current->cpu; }

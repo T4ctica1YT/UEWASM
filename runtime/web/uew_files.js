@@ -58,7 +58,7 @@
     if (v) { F.cache.delete(k); F.cache.set(k, v); }
     return v;
   };
-  F.seen = new Set(); F.refetched = 0;
+  F.seen = new Set(); F.refetched = 0; F.fetched = 0; F.puts = 0;
   // ?cachetrace=1: every block the game reads (its key) and every block that arrives (-key-1), in order, to replay
   // against other cache sizes and policies offline
   const TR = F.trace = new URLSearchParams(location.search).get("cachetrace") ? [] : null;
@@ -69,6 +69,8 @@
     if (F.seen.has(k)) F.refetched += buf.byteLength; else F.seen.add(k);
     F.cache.set(k, buf);
     F.cacheBytes += buf.byteLength;
+    // every 128 blocks (128 MiB): what the cache costs and what a too-small one re-downloads (uewasm-cli test reads this)
+    if (++F.puts % 128 === 0) console.log(`[files] cache ${F.cacheBytes >> 20} MB of ${F.cacheMax >> 20} MB; ${F.fetched >> 20} MB downloaded, ${F.refetched >> 20} MB refetched`);
     while (F.cacheBytes > F.cacheMax) {
       const [k0, v0] = F.cache.entries().next().value;
       F.cache.delete(k0);
@@ -83,11 +85,15 @@
     if (E) {
       const b = E.part(name(id, part));
       if (!b) throw new Error(`missing embedded part ${name(id, part)}`);
-      return { status: from == null ? 200 : 206, buf: new Uint8Array(await (from == null ? b : b.slice(from, to)).arrayBuffer()) };
+      const buf = new Uint8Array(await (from == null ? b : b.slice(from, to)).arrayBuffer());
+      F.fetched += buf.byteLength;
+      return { status: from == null ? 200 : 206, buf };
     }
     const r = await fetch(url(id, part), from == null ? {} : { headers: { Range: `bytes=${from}-${to - 1}` } });
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url(id, part)}`);
-    return { status: r.status, buf: new Uint8Array(await r.arrayBuffer()) };
+    const buf = new Uint8Array(await r.arrayBuffer());
+    F.fetched += buf.byteLength;
+    return { status: r.status, buf };
   };
 
   // where each block of a file sits: raw files are plain slices, deflated ones follow the size list in the index

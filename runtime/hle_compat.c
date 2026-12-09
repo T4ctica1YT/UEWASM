@@ -332,7 +332,6 @@ HLE(SetStretchBltMode) { RET(1); }
 HLE(SelectClipRgn) { RET(2); }
 HLE(OffsetRgn) { RET(2); }
 HLE(CreateHatchBrush) { RET(0x7A000101); }
-HLE(GetObjectA) { if (A3 && A2) memset(G2H(A3), 0, (size_t)(uint32_t)A2); RET(0); }
 HLE(GetPixelFormat) { RET(0); }
 HLE(DescribePixelFormat) { RET(0); }
 HLE(SetDeviceGammaRamp) { RET(0); }

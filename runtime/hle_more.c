@@ -652,7 +652,101 @@ HLE(CreateFontW) { RET(0x7A000302); }
 HLE(CreatePen) { RET(0x7A000303); }
 HLE(CreateSolidBrush) { RET(0x7A000304); }
 HLE(ExtTextOutW) { RET(1); }
-HLE(GetDIBits) { RET(0); }
+/* bitmaps the game loads through GDI (its splash logo, window icons): the pixels are kept so GetDIBits can hand them
+   back. Nothing is ever drawn with them here */
+typedef struct GBmp { uint32_t w, h, stride, bits; uint16_t bpp; } GBmp;
+#define GBMP_MAX 32
+#define GBMP_HANDLE(i) (0x7A000400u + 4u * (uint32_t)(i))
+static GBmp gbmp[GBMP_MAX];
+static uint32_t bmp_row(uint32_t w, uint32_t bpp) { return ((w * bpp + 31) / 32) * 4; }
+static GBmp* gbmp_of(uint64_t h)
+{
+    uint32_t v = (uint32_t)h;
+    if (v < 0x7A000400u || v >= 0x7A000400u + 4u * GBMP_MAX || ((v - 0x7A000400u) & 3)) return NULL;
+    GBmp* b = &gbmp[(v - 0x7A000400u) / 4];
+    return b->w ? b : NULL;
+}
+/* HBITMAP CreateDIBitmap(HDC, const BITMAPINFOHEADER*, DWORD, const void*, const BITMAPINFO*, UINT) */
+HLE(CreateDIBitmap)
+{
+    uint64_t hdr = A2, data = A4;
+    if (!hdr) { RET(0); return; }
+    int32_t hs = (int32_t)LD32(hdr + 8);
+    uint32_t w = (uint32_t)LD32(hdr + 4), h = hs < 0 ? (uint32_t)-hs : (uint32_t)hs, bpp = (uint32_t)LD16(hdr + 14);
+    if (!w || !h || !bpp || bpp > 32) { RET(0); return; }
+    int slot = -1;
+    for (int i = 0; i < GBMP_MAX && slot < 0; i++) if (!gbmp[i].w) slot = i;
+    if (slot < 0) { RET(0); return; }
+    GBmp* b = &gbmp[slot];
+    b->w = w; b->h = h; b->bpp = (uint16_t)bpp; b->stride = bmp_row(w, bpp);
+    b->bits = g_calloc((uint64_t)b->stride * h);
+    if (!b->bits) { memset(b, 0, sizeof *b); RET(0); return; }
+    if (data) memcpy(G2H(b->bits), G2H(data), (size_t)b->stride * h);
+    RET(GBMP_HANDLE(slot));
+}
+/* BITMAP: type, width, height, width bytes, planes, bits per pixel, bits pointer */
+static uint64_t bitm(uint64_t h, uint64_t cb, uint64_t o)
+{
+    GBmp* b = gbmp_of(h);
+    if (!b || !o) return 0;
+    uint64_t sz = RT_G32 ? 24 : 32;
+    if (cb < sz) return 0;
+    memset(G2H(o), 0, (size_t)sz);
+    ST32(o + 4, b->w);
+    ST32(o + 8, b->h);
+    ST32(o + 12, b->stride);
+    ST16(o + 16, 1);
+    ST16(o + 18, b->bpp);
+    if (RT_G32) ST32(o + 20, b->bits); else ST64(o + 24, b->bits);
+    return sz;
+}
+HLE(GetObjectA) { RET(bitm(A1, A2, A3)); }
+HLE(GetObjectW) { RET(bitm(A1, A2, A3)); }
+/* HBITMAP bits into the caller's buffer: source rows are bottom-up as a DIB has them */
+HLE(GetDIBits)
+{
+    GBmp* b = gbmp_of(A2);
+    uint64_t out = ARG(5), bmi = ARG(6);
+    uint32_t start = (uint32_t)A3, lines = (uint32_t)A4, want = bmi ? (uint32_t)LD16(bmi + 14) : 0;
+    if (!b || !bmi || !RT_G32) { RET(0); return; }
+    if (!want) want = 32;
+    if (want != 24 && want != 32) { RET(0); return; }
+    uint32_t dstrow = bmp_row(b->w, want);
+    if (bmi) {
+        ST32(bmi + 0, 40);
+        ST32(bmi + 4, (uint32_t)(int32_t)b->w);
+        ST32(bmi + 8, (uint32_t)(int32_t)b->h);
+        ST16(bmi + 12, 1);
+        ST16(bmi + 14, (uint16_t)want);
+        ST32(bmi + 16, 0);
+        ST32(bmi + 20, dstrow * b->h);
+    }
+    if (!lines || !out) { RET(b->h); return; }
+    if (start >= b->h) { RET(0); return; }
+    if (lines > b->h - start) lines = b->h - start;
+    for (uint32_t y = 0; y < lines; y++) {
+        const uint8_t* s = G2H(b->bits) + (size_t)b->stride * y;
+        uint8_t* d = G2H(out) + (size_t)dstrow * y;
+        for (uint32_t x = 0; x < b->w; x++) {
+            uint8_t r = 0, g = 0, bl = 0, a = 255;
+            if (b->bpp == 32) { bl = s[4 * x]; g = s[4 * x + 1]; r = s[4 * x + 2]; a = s[4 * x + 3]; }
+            else if (b->bpp == 24) { bl = s[3 * x]; g = s[3 * x + 1]; r = s[3 * x + 2]; }
+            else if (b->bpp == 16) { uint16_t v = (uint16_t)(s[2 * x] | (s[2 * x + 1] << 8)); r = (uint8_t)((v >> 10 & 31) * 255 / 31); g = (uint8_t)((v >> 5 & 31) * 255 / 31); bl = (uint8_t)((v & 31) * 255 / 31); }
+            else if (b->bpp == 8) { bl = g = r = s[x]; }
+            if (want == 32) { d[4 * x] = bl; d[4 * x + 1] = g; d[4 * x + 2] = r; d[4 * x + 3] = a; }
+            else { d[3 * x] = bl; d[3 * x + 1] = g; d[3 * x + 2] = r; }
+        }
+    }
+    RET(lines);
+}
+HLE(DeleteObject)
+{
+    GBmp* b = gbmp_of(A1);
+    if (!b) { RET(1); return; }
+    g_free(b->bits);
+    memset(b, 0, sizeof *b);
+    RET(1);
+}
 HLE(GetPixel) { RET(0); }
 HLE(GetTextMetricsW) { if (A2) { memset(G2H(A2), 0, 60); ST32(A2, 16); ST32(A2 + 4, 13); ST32(A2 + 8, 3); ST32(A2 + 20, 7); ST32(A2 + 24, 14); ST32(A2 + 28, 400); } RET(1); }
 HLE(LineTo) { RET(1); }
@@ -1219,7 +1313,6 @@ HLE(DrawFocusRect) { RET(1); }
 HLE(DrawEdge) { RET(1); }
 HLE(SetROP2) { RET(13); }                               /* the previous mode: R2_COPYPEN */
 HLE(CreateDCA) { RET(0x70003); }                        /* as CreateDCW: the screen's device context */
-HLE(CreateDIBitmap) { RET(0x90007); }                  /* a bitmap handle, as CreateDIBSection gives: UE2's splash checks it is not NULL */
 /* menus: none are shown, so a menu has no items and changes to it succeed */
 static uint64_t next_menu = 0x7A000200;
 HLE(LoadMenuW) { RET(next_menu++); }

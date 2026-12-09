@@ -182,6 +182,15 @@ HLE(SHGetFolderPathW)
     utf8_to_wstr(hle_csidl_path((int)A2), ARG(5), 260);
     RET(0);
 }
+HLE(SHGetFolderPathA)
+{
+    const char* p = hle_csidl_path((int)A2);
+    size_t n = strlen(p);
+    if (n > 259) n = 259;
+    memcpy(G2H(ARG(5)), p, n);
+    ST8(ARG(5) + n, 0);
+    RET(0);
+}
 
 /* SHGetKnownFolderPath: the folders games ask for, by FOLDERID; the path is CoTaskMemAlloc'd */
 HLE(SHGetKnownFolderPath)
@@ -283,7 +292,6 @@ STUB(ImmGetProperty, 0)
 /* GDI and OpenGL: no native drawing surface */
 STUB(GetStockObject, 0x90001)
 STUB(SelectObject, 0x90001)
-STUB(DeleteObject, 1)
 STUB(CreateCompatibleDC, 0x70002)
 STUB(CreateDCW, 0x70003)
 STUB(DeleteDC, 1)
@@ -330,7 +338,6 @@ STUB(SetBkMode, 1)
 STUB(SetTextAlign, 0)
 STUB(TextOutW, 1)
 STUB(ExtEscape, 0)
-STUB(GetObjectW, 0)
 STUB(ChoosePixelFormat, 0)
 STUB(SetPixelFormat, 0)
 STUB(SwapBuffers, 0)

@@ -755,6 +755,7 @@ static void adapter_desc(CPU* c, int v1)
     /* video memory from the build's memory limit (UE sizes its texture pool from it); 2 GB without one */
     extern int host_page_int(const char* name);
     uint64_t gpu_mb = host_page_int("uewGpuMB");
+    { int q = host_query_int("gpumb"); if (q >= 16 && q <= 32768) gpu_mb = (uint64_t)q; }   /* ?gpumb=N: try a smaller pool without relinking */
     if (!gpu_mb) gpu_mb = 2048;
     ST64(d + 272, gpu_mb << 20);
     ST64(d + 288, gpu_mb << 20);

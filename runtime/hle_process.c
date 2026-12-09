@@ -377,6 +377,15 @@ static void cxx_describe(uint64_t args, uint32_t n)
     host_log("[seh] C++ exception %.120s (object %llx)", type, (unsigned long long)obj);
     void rt_peek(void);
     rt_peek();
+    if (guest_ptr(obj)) host_log("[seh]   object: %08x %08x %08x %08x %08x %08x", (unsigned)LD32(obj), (unsigned)LD32(obj + 4),
+                                 (unsigned)LD32(obj + 8), (unsigned)LD32(obj + 0xc), (unsigned)LD32(obj + 0x10), (unsigned)LD32(obj + 0x14));
+    /* UE2 throws its assert text as a counted wide string: refcount, length, then the characters */
+    { uint32_t len = guest_ptr(obj) ? (uint32_t)LD32(obj + 4) : 0;
+      if (len > 8 && len < 4000 && guest_ptr(obj + 8)) {
+          char a[1600];
+          wstr_to_utf8(obj + 8, a, sizeof a);
+          if ((unsigned char)a[0] >= 0x20) host_log("[seh]   text(%u): %s", len, a);
+      } }
     if (!guest_ptr(obj)) return;
     /* a thrown string (Unreal's appThrowf throws its TCHAR buffer): .PA_W / .PB_W wide, .PAD / .PBD narrow */
     int wide = !strcmp(type, ".PA_W") || !strcmp(type, ".PB_W"), narrow = !strcmp(type, ".PAD") || !strcmp(type, ".PBD");
@@ -386,6 +395,7 @@ static void cxx_describe(uint64_t args, uint32_t n)
     if (wide) wstr_to_utf8(w, msg, sizeof msg);
     else snprintf(msg, sizeof msg, "%s", GSTR(w));
     if ((unsigned char)msg[0] >= 0x20) host_log("[seh]   %s: %s", wide || narrow ? "message" : "what()", msg);
+
 }
 HLE(RaiseException)
 {
@@ -404,6 +414,7 @@ HLE(RaiseException)
         static int quiet = -1;
         if (quiet < 0) quiet = !host_query_flag("sehdebug");
         if (!quiet) { host_log("[seh] RaiseException code=%08x from %llx", (unsigned)A1, (unsigned long long)LD64(R(4))); if ((uint32_t)A1 == 0xE06D7363u) cxx_describe(A4, (uint32_t)A3); }
+        { static int ndump; extern void rt_ring_dump(void); if (!quiet && ndump++ < 3) rt_ring_dump(); }
         uint32_t esp = (uint32_t)LD32(R(4) + 8 * 21);   /* the guest esp at the call (rt_hle32 keeps it above the arguments) */
         uint64_t a1 = A1, a2 = A2, a3 = A3, a4 = A4;   /* the handlers' calls reuse the argument registers */
         if (rt_seh_raise32(c, (uint32_t)a1, (uint32_t)a2, (uint32_t)a3, a4, (uint32_t)LD64(R(4)), esp)) { RET(0); return; }

@@ -2152,9 +2152,9 @@ static Variant* lib_variant(GpuShader* s, const uint32_t depth[8], const char* p
     v->next = w->vars;
     w->vars = v;
     DxWgslOpts o = { 0 };
+    { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
     memcpy(o.depth_srv, depth, 16);
     memcpy(o.float_srv, depth + 4, 16);
-    { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
     o.lib = 1;
     o.prefix = prefix;
     o.group = group;
@@ -2892,9 +2892,14 @@ static void present(GpuRes* bb, uint32_t w, uint32_t h)
 {
     (void)w; (void)h;
     if (!g_ok) return;
+    /* the first displayed frame: uewasm-cli test reads this line for load time (the log adds the timestamp) */
+    { static int first; if (!first) { first = 1; host_log("[frame] first present at %.2f s", (double)host_ticks_ns() / 1e9); } }
     /* every 600 frames: how much of the guest memory the game uses now and at most, and the wasm memory's size */
-    { static uint64_t frames;
+    { static uint64_t frames, t0;
       if (++frames % 600 == 0) {
+          uint64_t now = host_ticks_ns();
+          if (t0) host_log("[fps] %llu frames: %.1f fps", (unsigned long long)frames, 600e9 / (double)(now - t0));
+          t0 = now;
           extern uint64_t MEM_SIZE, g_shader_count, g_shader_bytes, g_res_live, g_shader_distinct, g_shader_distinct_bytes;
           host_log("[mem] game memory %llu MB in use, %llu MB at most, of %llu MB; wasm memory %llu MB", (unsigned long long)(g_mem_used() >> 20),
                    (unsigned long long)(g_mem_peak() >> 20), (unsigned long long)(MEM_SIZE >> 20), (unsigned long long)(__builtin_wasm_memory_size(0) >> 4));
@@ -3109,6 +3114,7 @@ GpuBackend* gpu_wgpu_backend(void)
         tried = 1;
         int w, h;
         host_canvas_size(&w, &h);
+        { int q = host_query_int("ringmb"); if (q >= 4 && q <= 256) ring_size = (uint32_t)q << 20; }   /* ?ringmb=N: A/B the upload ring */
         ring = malloc(ring_size);
         uewg_ring_used_at(&ring_used);
         int r = ring ? uewg_init(w, h, ring, (int)ring_size) : 0;

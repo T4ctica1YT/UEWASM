@@ -40,6 +40,9 @@ void hle_missing(CPU* c, const Thunk* e)
 {
     GuestFn f = hle_by_ordinal(e->dll, e->name);
     if (f) { f(c); return; }
+    /* a managed assembly's entry point (mscoree!_CorDllMain): Windows hands these DLLs to the CLR, which adopts them,
+       so the load succeeds. Reporting failure here made every managed game DLL fail to initialise */
+    if (!strcmp(e->name, "_CorDllMain") || !strcmp(e->name, "_CorExeMain")) { RET(1); return; }
     static const char* seen[512];
     static int nseen;
     int known = 0;
@@ -52,6 +55,7 @@ void hle_missing(CPU* c, const Thunk* e)
        mistake 0 for S_OK and use a null object), XInput reports no pad, everything else FALSE/NULL with the error set */
     static const char* com_dlls[] = { "mfplat", "mfreadwrite", "mf.dll", "ole32", "combase", "oleaut32", "d2d1", "dwrite", "windowscodecs",
                                       "d3d9", "d3d8", "d3d10", "d3d12", "dxgi", "d3dcompiler", "dsound", "xaudio2", "mmdevapi", "propsys",
+                                      "ddraw",
                                       "uiautomationcore", "api-ms-win-core-winrt", "dcomp", "dxva2", "evr", "dxcore", 0 };
     char dll[64];
     size_t n = 0;
@@ -420,7 +424,22 @@ HLE(_initterm_e)
 HLE(_crt_atexit) { if (atexit_n < 256) atexit_fns[atexit_n++] = A1; RET(0); }
 HLE(atexit) { if (atexit_n < 256) atexit_fns[atexit_n++] = A1; RET(0); }
 HLE(_register_onexit_function) { if (atexit_n < 256) atexit_fns[atexit_n++] = A2; RET(0); }
-HLE(_initialize_onexit_table) { RET(0); }
+HLE(_initialize_onexit_table)
+{
+    if (!A1) { RET((uint64_t)-1); return; }
+    /* The table belongs to the module that owns it (ucrtbase with the DLL CRT). Its entries hold encoded
+       nulls made with that module's security cookie, so run the module's own initializer instead of leaving
+       the table zero: decoding a zero first entry yields a non-null encoded pointer, which _recalloc then
+       receives as an array address. */
+    const ModuleInfo* m = rt_module_at(A1);
+    uint64_t fn = m ? rt_get_export_named(m->base, "_initialize_onexit_table") : 0;
+    if (fn) {
+        uint64_t a[1] = { A1 };
+        RET(rt_invoke(c, fn, 1, a));
+        return;
+    }
+    RET(0);
+}
 HLE(_execute_onexit_table) { run_atexit(c); RET(0); }
 HLE(_register_thread_local_exe_atexit_callback) { RET(0); }
 HLE(exit) { int code = (int)A1; host_log("[exit] exit(%d) from %llx", code, (unsigned long long)LD64(R(4))); run_atexit(c); rt_exit(code); }

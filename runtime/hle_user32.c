@@ -3,14 +3,19 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+void hle_set_error(uint32_t e);
 
-typedef struct { uint64_t proc; char name[128]; uint64_t atom; } WClass;
+typedef struct { uint64_t proc; char name[128]; uint64_t atom, namep; } WClass;
 typedef struct { uint64_t hwnd, proc; int w, h, x, y, visible; uint64_t style, exstyle, userdata; unsigned tid; } Wnd;
 /* tid: the thread whose queue it is in (the window's creator, or a PostThreadMessage target); 0 = any thread */
 typedef struct { uint64_t hwnd, wparam, lparam; uint32_t msg, time; unsigned tid; } Msg;
 
 static WClass classes[64];
 static int nclasses;
+static int is_system_class(uint64_t p);
+static void control_proc(CPU* c);
+static uint64_t ctl_thunk(void) { static uint64_t t; if (!t) t = rt_dyn_thunk_n(control_proc, "ctl_proc", 4); return t; }
 static Wnd wins[64];
 static int nwins;
 /* every thread's posted messages in one list, in posting order; each thread takes only its own (as Windows keeps a
@@ -168,6 +173,7 @@ HLE(RegisterClassW)
     class_fields(A1, 0, &k->proc, &name);
     wcopy_name(name, k->name, sizeof k->name);
     k->atom = 0xC000 + (uint64_t)nclasses;
+    k->namep = name;
     RET(k->atom);
 }
 HLE(RegisterClassExW)
@@ -178,6 +184,8 @@ HLE(RegisterClassExW)
     class_fields(A1, 1, &k->proc, &name);
     wcopy_name(name, k->name, sizeof k->name);
     k->atom = 0xC000 + (uint64_t)nclasses;
+    k->namep = name;
+    host_log("[wnd] RegisterClassExW(%s) atom %llx proc %llx", k->name, (unsigned long long)k->atom, (unsigned long long)k->proc);
     RET(k->atom);
 }
 static void acopy_name(uint64_t p, char* out, size_t cap)
@@ -196,6 +204,7 @@ static void register_class_a(CPU* c)
     class_fields(A1, LD32(A1) == (RT_G32 ? 48u : 80u), &k->proc, &name);
     acopy_name(name, k->name, sizeof k->name);
     k->atom = 0xC000 + (uint64_t)nclasses;
+    k->namep = name;
     RET(k->atom);
 }
 HLE(RegisterClassA) { register_class_a(c); }
@@ -245,6 +254,50 @@ HLE(GetClassInfoExA) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; 
 HLE(GetClassInfoW) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) wcopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 0)); }
 HLE(GetClassInfoA) { char n[128] = ""; uint64_t atom = A2 < 0x10000 ? A2 : 0; if (!atom) acopy_name(A2, n, sizeof n); RET(class_info(c, n, atom, A2, A3, 0)); }
 HLE(RegisterClassExA) { register_class_a(c); }
+/* a registered class by name or atom: the engine registers its window class, then checks it with GetClassInfo */
+static WClass* find_class(uint64_t cls)
+{
+    char want[128] = { 0 };
+    if (cls >= 0x10000) wcopy_name(cls, want, sizeof want);
+    for (int i = 0; i < nclasses; i++)
+        if (cls < 0x10000 ? classes[i].atom == cls : !strcmp(classes[i].name, want)) return &classes[i];
+    return NULL;
+}
+static void fill_class(WClass* k, uint64_t hinst, uint64_t out, int ex)
+{
+    if (!out) return;
+    uint32_t size = ex ? (RT_G32 ? 48u : 80u) : (RT_G32 ? 40u : 72u);
+    memset(G2H(out), 0, size);
+    if (ex) ST32(out, size);
+    STP(out + (ex ? 8 : 4), k->proc);
+    STP(out + (ex ? 40 : 36), k->namep);
+    STP(out + (ex ? 20 : 16), hinst);
+}
+/* the control classes Windows provides itself: the engine asks for one's window proc and subclasses it */
+static void control_proc(CPU* c) { RET((uint32_t)A2 == 0x81u ? 1 : 0); }   /* WM_NCCREATE */
+static int name_is(uint64_t p, const char* lit)
+{
+    char b[64];
+    wcopy_name(p, b, sizeof b);
+    size_t i = 0;
+    for (; lit[i]; i++) {
+        char c = b[i], l = lit[i];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (l >= 'a' && l <= 'z') l -= 32;
+        if (c != l) return 0;
+    }
+    return b[i] == 0;
+}
+static int is_system_class(uint64_t p)
+{
+    static const char* const names[] = { "BUTTON", "EDIT", "LISTBOX", "COMBOBOX", "STATIC", "SCROLLBAR", "MDICLIENT",
+        "SysTabControl32", "SysListView32", "SysTreeView32", "SysHeader32", "SysPager", "SysLink", "SysMonthCal32",
+        "SysDateTimePick32", "SysIPAddress32", "tooltips_class32", "msctls_progress32", "msctls_trackbar32",
+        "msctls_updown32", "msctls_statusbar32", "msctls_hotkey32", "ComboBoxEx32",
+        "RICHEDIT", "RICHEDIT20A", "RICHEDIT20W", "RICHEDIT50W" };   /* riched32/20 register these when loaded */
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) if (name_is(p, names[i])) return 1;
+    return 0;
+}
 STUB(UnregisterClassW, 1)
 STUB(UnregisterClassA, 1)
 /* the class name and title as wide copies, then the wide version */
@@ -276,7 +329,7 @@ HLE(CreateWindowExW)
     memset(w, 0, sizeof *w);
     w->hwnd = HWND_BASE + 0x10ull * (uint64_t)(nwins + 1);
     w->tid = sched_current_id();
-    w->proc = k ? k->proc : 0;
+    w->proc = k ? k->proc : (is_system_class(A2) ? ctl_thunk() : 0);
     w->style = A4;
     w->exstyle = A1;
     int x = (int)(int32_t)ARG(5), y = (int)(int32_t)ARG(6), cw = (int)(int32_t)ARG(7), ch = (int)(int32_t)ARG(8);
@@ -772,6 +825,7 @@ HLE(SetTimer) { RET(A2 ? A2 : 1); }
 STUB(KillTimer, 1)
 HLE(MessageBoxW) { char t[1024], m[2048]; wstr_to_utf8(A3, t, sizeof t); wstr_to_utf8(A2, m, sizeof m); host_log("[messagebox] %s: %s", t, m); RET(1); }
 HLE(MessageBoxA) { host_log("[messagebox] %s: %s", A3 ? GSTR(A3) : "", A2 ? GSTR(A2) : ""); RET(1); }
+STUB(GetLastActivePopup, 0)
 STUB(DialogBoxParamW, 1)
 STUB(EndDialog, 1)
 STUB(GetDlgItem, 0)
