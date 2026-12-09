@@ -419,7 +419,8 @@ HLE(GetProcAddress)
     uint64_t hle_export_override(const char* module, const char* name);
     const ModuleInfo* m = A2 >= 0x10000 ? rt_module_at(h) : NULL;
     uint64_t o = m ? hle_export_override(m->name, name) : 0;
-    uint64_t r = o ? o : rt_get_export(h, name);
+    /* A2 below 0x10000 is an ordinal, anything else a name: say which, instead of guessing from the host pointer */
+    uint64_t r = o ? o : A2 >= 0x10000 ? rt_get_export_named(h, name) : rt_get_export(h, name);
     if (!r) {
         static int said;
         const ModuleInfo* mi = rt_module_at(h);

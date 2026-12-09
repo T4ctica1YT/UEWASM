@@ -1016,6 +1016,7 @@ static Variant* variant_ex(GpuShader* s, const uint32_t depth[8], const DxSig* v
     w->vars = v;
     DxWgslOpts o = { 0 };
     { static int ms; if (!ms) ms = uewg_max_storage(); o.max_storage = ms; }
+    { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
     o.vs_out = vs_out;
     o.out_interp = interp;
     o.use_interp = use_interp;
@@ -2153,6 +2154,7 @@ static Variant* lib_variant(GpuShader* s, const uint32_t depth[8], const char* p
     DxWgslOpts o = { 0 };
     memcpy(o.depth_srv, depth, 16);
     memcpy(o.float_srv, depth + 4, 16);
+    { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
     o.lib = 1;
     o.prefix = prefix;
     o.group = group;

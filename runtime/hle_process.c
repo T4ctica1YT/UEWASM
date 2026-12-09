@@ -83,6 +83,10 @@ static void env_set(const char* name, const char* value)
     env_publish();
 }
 
+/* the command line as guest strings (narrow and wide), for ucrtbase's own copy (see init_dll_cmdline in rt.c) */
+uint64_t process_cmdline_a(void) { return cmd_a; }
+uint64_t process_cmdline_w(void) { return cmd_w; }
+
 /* arguments added before the game first reads its command line (the Epic sign-in's, as the launcher passes them) */
 void process_cmdline_append(const char* s)
 {

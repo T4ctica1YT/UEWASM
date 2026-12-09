@@ -1293,7 +1293,11 @@ uint64_t rt_thunk_by_name(const char* name)
     return 0;
 }
 
-uint64_t rt_get_export(uint64_t base, const char* name)
+static uint64_t export_find(uint64_t base, const char* name, int by_name);
+uint64_t rt_get_export(uint64_t base, const char* name) { return export_find(base, name, 0); }
+/* by name only: rt_get_export reads a pointer below 0x10000 as an ordinal */
+uint64_t rt_get_export_named(uint64_t base, const char* name) { return export_find(base, name, 1); }
+static uint64_t export_find(uint64_t base, const char* name, int by_name)
 {
     uint64_t pe = base + LD32(base + 0x3C);
     uint64_t dd = pe + 24 + (LD16(pe + 24) == 0x10B ? 96 : 112);
@@ -1303,7 +1307,7 @@ uint64_t rt_get_export(uint64_t base, const char* name)
     uint64_t ordbase = LD32(e + 16), nfun = LD32(e + 20), nnames = LD32(e + 24);
     uint64_t afun = base + LD32(e + 28), anames = base + LD32(e + 32), aords = base + LD32(e + 36);
     uint64_t rva = 0;
-    if ((uintptr_t)name < 0x10000) {
+    if (!by_name && (uintptr_t)name < 0x10000) {
         uint64_t i = (uintptr_t)name - ordbase;
         if (i < nfun) rva = LD32(afun + 4 * i);
     } else {
@@ -1321,7 +1325,7 @@ uint64_t rt_get_export(uint64_t base, const char* name)
         if (!dot) return 0;
         *dot = 0;
         const ModuleInfo* m = rt_find_module(fwd);
-        return m ? rt_get_export(m->base, dot + 1) : rt_thunk_by_name(dot + 1);
+        return m ? rt_get_export_named(m->base, dot + 1) : rt_thunk_by_name(dot + 1);
     }
     return base + rva;
 }
@@ -1484,6 +1488,21 @@ int rt_module_started(uint64_t base)
     return 1;
 }
 
+/* ucrtbase takes the command line from its own _acmdln and _wcmdln, which its DllMain fills from GetCommandLine. That
+   DllMain never runs here (the image has no callable entry for it), so a program built with the DLL CRT saw only its own
+   name: argc was 1 and argv[1..] were missing, however many arguments the page passed. __p__acmdln and __p__wcmdln return
+   the addresses of those two variables; set them before the exe's startup code parses the line. */
+uint64_t process_cmdline_a(void);
+uint64_t process_cmdline_w(void);
+static void init_dll_cmdline(CPU* c)
+{
+    const ModuleInfo* m = rt_find_module("ucrtbase.dll");
+    if (!m) return;
+    uint64_t pa = rt_get_export_named(m->base, "__p__acmdln"), pw = rt_get_export_named(m->base, "__p__wcmdln");
+    if (pa) { uint64_t v = rt_invoke(c, pa, 0, NULL); if (v) STP(v, process_cmdline_a()); }
+    if (pw) { uint64_t v = rt_invoke(c, pw, 0, NULL); if (v) STP(v, process_cmdline_w()); }
+}
+
 static int guest_main(void* arg)
 {
     CPU* c = arg;
@@ -1491,6 +1510,7 @@ static int guest_main(void* arg)
     if (setjmp(exit_jmp) == 0) {
         for (size_t i = 0; i < rt_module_count; i++)
             if (!rt_module_lazy[i]) start_module(c, i);
+        init_dll_cmdline(c);
         R(4) -= GP;
         STP(R(4), RET_SENTINEL);
         rt_call(c, exe->base + exe->entry_rva);

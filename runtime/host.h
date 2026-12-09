@@ -60,6 +60,9 @@ extern uint64_t g_exe_base;
 const ModuleInfo* rt_find_module(const char* name);
 const ModuleInfo* rt_module_at(uint64_t addr);
 uint64_t rt_get_export(uint64_t base, const char* name);
+/* by name only. rt_get_export takes a pointer below 0x10000 for an ordinal, and in the wasm build a string literal can live
+   there (0xd590 was one), so a lookup by a literal name must use this one */
+uint64_t rt_get_export_named(uint64_t base, const char* name);
 uint64_t rt_thunk_by_name(const char* name);
 extern uint64_t g_teb, g_peb;
 extern CPU main_cpu;

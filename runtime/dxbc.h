@@ -78,6 +78,10 @@ typedef struct DxWgslOpts {
     int use_interp;
     /* storage buffers per stage the device allows (0 = 16) */
     int max_storage;
+    /* flush denormals to a signed zero on the inputs and outputs of float maths, as D3D11 requires (page switch ?ftz=1).
+       WGSL only allows flushing and a GPU may keep denormals in a multiply (one did), so this is what makes the result
+       match D3D11 exactly. It adds work to every float instruction, so it is off by default */
+    int flush_denorm;
 } DxWgslOpts;
 
 const char* dxbc_wgsl_helpers(void);

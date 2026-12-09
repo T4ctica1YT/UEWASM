@@ -33,6 +33,8 @@ int main(int argc, char** argv)
         int lib = getenv("UEW_LIB") != NULL;
         DxWgslOpts op = { 0 };
         op.lib = lib;
+        /* UEW_FTZ=1: flush denormals on float maths, as the page switch ?ftz=1 does */
+        op.flush_denorm = getenv("UEW_FTZ") != NULL;
         op.prefix = "a_";
         /* UEW_INTERP=1: honour pixel input interpolation, and give vertex outputs noperspective centroid */
         static const char all5[32] = { 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 };

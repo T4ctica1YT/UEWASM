@@ -241,6 +241,7 @@ Add these to the game's address, for example `index.html?syncshaders=1&nocull=1`
 |---|---|
 | `?syncshaders=1` | Compile each pipeline when first drawn. Exact first frames, but freezes while compiling. |
 | `?skipshaders=1` | Drop draws whose pipeline is still compiling instead of waiting for it. Faster, but can lose one-off effects. |
+| `?ftz=1` | Flush denormal numbers to zero on every float instruction of Direct3D 10/11 shaders, as D3D11 requires. Costs shader time, so it is off by default; try it when a result differs from the original only for tiny values. See [SHADER-FIDELITY.md](SHADER-FIDELITY.md). |
 | `?noresolve=1` | Skip MSAA resolves (diagnostic). |
 | `?nocull=1` | Turn off back-face culling (diagnostic). |
 | `?depthalways=1` | Turn off the depth test for draws that don't write depth (diagnostic). |
@@ -317,6 +318,9 @@ one go. That's the simplest way to remove heavy effects.
 ---
 
 ## For developers: fixing the shader translator
+
+To check that translated shaders give the same results as the originals (precision, NaN handling, derivatives,
+integer edge cases and how to test them), see [SHADER-FIDELITY.md](SHADER-FIDELITY.md).
 
 Where things live:
 

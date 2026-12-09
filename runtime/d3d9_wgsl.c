@@ -544,16 +544,16 @@ static void emit(Tr* t, uint32_t op, uint32_t ctrl, int pred, Param* pp, Param* 
     case OP_SUB: snprintf(e, sizeof e, "(%s - %s)", a, b2); break;
     case OP_MUL: snprintf(e, sizeof e, "(%s * %s)", a, b2); break;
     case OP_MAD: snprintf(e, sizeof e, "(%s * %s + %s)", a, b2, c3); break;
-    case OP_RCP: snprintf(e, sizeof e, "vec4<f32>(1.0 / (%s).x)", a); break;
-    case OP_RSQ: snprintf(e, sizeof e, "vec4<f32>(inverseSqrt(abs((%s).x)))", a); break;
+    case OP_RCP: snprintf(e, sizeof e, "vec4<f32>(uew_rcp((%s).x))", a); break;
+    case OP_RSQ: snprintf(e, sizeof e, "vec4<f32>(uew_rsq((%s).x))", a); break;
     case OP_DP3: snprintf(e, sizeof e, "vec4<f32>(dot((%s).xyz, (%s).xyz))", a, b2); break;
     case OP_DP4: snprintf(e, sizeof e, "vec4<f32>(dot(%s, %s))", a, b2); break;
-    case OP_MIN: snprintf(e, sizeof e, "min(%s, %s)", a, b2); break;
-    case OP_MAX: snprintf(e, sizeof e, "max(%s, %s)", a, b2); break;
+    case OP_MIN: snprintf(e, sizeof e, "uew_min(%s, %s)", a, b2); break;
+    case OP_MAX: snprintf(e, sizeof e, "uew_max(%s, %s)", a, b2); break;
     case OP_SLT: snprintf(e, sizeof e, "select(vec4<f32>(0.0), vec4<f32>(1.0), %s < %s)", a, b2); break;
     case OP_SGE: snprintf(e, sizeof e, "select(vec4<f32>(0.0), vec4<f32>(1.0), %s >= %s)", a, b2); break;
     case OP_EXP: case OP_EXPP: snprintf(e, sizeof e, "vec4<f32>(exp2((%s).x))", a); break;
-    case OP_LOG: case OP_LOGP: snprintf(e, sizeof e, "vec4<f32>(log2(abs((%s).x)))", a); break;
+    case OP_LOG: case OP_LOGP: snprintf(e, sizeof e, "vec4<f32>(uew_log((%s).x))", a); break;
     case OP_LIT: snprintf(e, sizeof e, "uew_lit(%s)", a); break;
     case OP_DST: snprintf(e, sizeof e, "vec4<f32>(1.0, (%s).y * (%s).y, (%s).z, (%s).w)", a, b2, a, b2); break;
     case OP_LRP: snprintf(e, sizeof e, "mix(%s, %s, %s)", c3, b2, a); break;
@@ -875,9 +875,20 @@ static int ps_loc(const Tr* t, const Slot* sl, int fallback)
 
 static const char HELPERS[] =
     "diagnostic(off, derivative_uniformity);\n"
+    /* rcp and rsq: Direct3D 9 gives infinity for a zero source (the pixel shader pages and the text of the vertex shader pages;
+       the vertex pseudo-code says FLT_MAX, the one place the documentation disagrees with itself) and exactly 1.0 for 1.0.
+       rsq takes the absolute value first, so its zero is always +0. WGSL leaves 1/0 and inverseSqrt(0) undefined. The
+       infinity is built from the operand's bits: a constant infinity bit pattern is rejected by the WGSL compiler. */
+    "fn uew_rcp(x: f32) -> f32 { let b = bitcast<u32>(x); return select(select(1.0 / x, 1.0, x == 1.0), bitcast<f32>((b & 0x80000000u) | 0x7F800000u), (b & 0x7FFFFFFFu) == 0u); }\n"
+    "fn uew_rsq(x: f32) -> f32 { let a = abs(x); let b = bitcast<u32>(a); return select(select(inverseSqrt(a), 1.0, a == 1.0), bitcast<f32>(b | 0x7F800000u), b == 0u); }\n"
+    /* log: log2(abs(x)), and -FLT_MAX for a zero source (D3D9 vs and ps pages). min and max are the pages' pseudo-code,
+       (a < b) ? a : b and (a >= b) ? a : b, which differs from WGSL's min and max for equal values (the sign of a zero) and NaN. */
+    "fn uew_log(x: f32) -> f32 { return select(log2(abs(x)), bitcast<f32>(0xFF7FFFFFu), x == 0.0); }\n"
+    "fn uew_min(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a < b); }\n"
+    "fn uew_max(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> { return select(b, a, a >= b); }\n"
     "fn uew_pow(x: f32, y: f32) -> f32 { return select(exp2(y * log2(abs(x))), 1.0, y == 0.0); }\n"
     "fn uew_nrm(v: vec4<f32>) -> vec4<f32> { let l = dot(v.xyz, v.xyz); return select(v * inverseSqrt(l), vec4<f32>(0.0), l == 0.0); }\n"
-    "fn uew_lit(s: vec4<f32>) -> vec4<f32> { let d = max(s.x, 0.0); let sp = select(0.0, uew_pow(max(s.y, 0.0), clamp(s.w, -127.9961, 127.9961)), s.x > 0.0); return vec4<f32>(1.0, d, sp, 1.0); }\n";
+    "fn uew_lit(s: vec4<f32>) -> vec4<f32> { let d = max(s.x, 0.0); let sp = select(0.0, uew_pow(s.y, clamp(s.w, -127.9961, 127.9961)), s.x > 0.0 && s.y > 0.0); return vec4<f32>(1.0, d, sp, 1.0); }\n";
 
 int d3d9_to_wgsl(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxWgsl* out)
 {

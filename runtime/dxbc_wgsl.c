@@ -20,6 +20,7 @@ typedef struct {
     int nloops;
     int ps_depth;
     int sat;   /* _sat on the instruction being translated: clamps every float result it writes */
+    int ftz;   /* the instruction being translated is float maths and ?ftz is on: flush denormal operands and results */
     char in_interp[32];
     /* two-result instructions (udiv, imul, umul, sincos, swapc) read all sources before writing either result */
     int defer, ndefer;
@@ -119,7 +120,7 @@ static void conv_from_f(Str* s, int kind, int n, const char* e)
     else sp(s, "bitcast<%s>(%s)", vt(kind, n), e);
 }
 
-static void src(Tw* tr, Str* s, Op* o, int dmask, int nfixed, int kind)
+static void src_raw(Tw* tr, Str* s, Op* o, int dmask, int nfixed, int kind)
 {
     int sel[4], n = 0;
     if (dmask >= 0) { for (int i = 0; i < 4; i++) if (dmask & (1 << i)) sel[n++] = o->swz[i]; }
@@ -151,6 +152,19 @@ static void src(Tw* tr, Str* s, Op* o, int dmask, int nfixed, int kind)
     free(c.p);
 }
 
+/* float operand of a math instruction: with ?ftz on, a denormal reads as a signed zero (D3D11 flushes denormals on the input
+   and output of any float maths; mov and data movement leave them alone, so only math instructions set tr->ftz) */
+static void src(Tw* tr, Str* s, Op* o, int dmask, int nfixed, int kind)
+{
+    if (!tr->ftz || kind != K_F || o->type == T_IMM32 || o->type == T_IMM64) { src_raw(tr, s, o, dmask, nfixed, kind); return; }
+    int n = dmask >= 0 ? popc4(dmask) : nfixed;
+    if (n < 1) n = 1;
+    Str t = { 0 };
+    src_raw(tr, &t, o, dmask, nfixed, kind);
+    sp(s, "uew_ftz%d(%s)", n, t.p);
+    free(t.p);
+}
+
 static void ind(Tw* tr) { for (int i = 0; i <= tr->indent; i++) sp(&tr->body, "    "); }
 
 static int dm(Op* d) { return d->type == T_NULL ? 1 : (d->mask ? d->mask : 1); }
@@ -160,8 +174,13 @@ static void assign(Tw* tr, Op* d, int kind, int sat, const char* expr)
     if (d->type == T_NULL || d->type == T_OMASK) return;
     int m = dm(d), n = popc4(m);
     Str v = { 0 };
-    if ((sat || tr->sat) && kind == K_F) sp(&v, "saturate(%s)", expr);
+    Str fx = { 0 };
+    /* ?ftz: a denormal result of float maths becomes a signed zero, before _sat sees it */
+    if (tr->ftz && kind == K_F) { sp(&fx, "uew_ftz%d(%s)", n, expr); expr = fx.p; }
+    /* sat(NaN) is 0 in D3D11 (min(1, max(0, x)) with D3D's min and max, which return the non-NaN operand); WGSL's saturate is not defined for NaN */
+    if ((sat || tr->sat) && kind == K_F) sp(&v, "uew_sat%d(%s)", n, expr);
     else sp(&v, "%s", expr);
+    free(fx.p);
     Str f = { 0 };
     if (kind == K_F) sp(&f, "%s", v.p);
     else sp(&f, "bitcast<%s>(%s)", vt(K_F, n), v.p);
@@ -203,6 +222,174 @@ static void bin(Tw* tr, Op** o, int sat, int kind, const char* op, int fn)
     if (fn) { sp(&e, "%s(", op); src(tr, &e, o[1], m, 0, kind); sp(&e, ", "); src(tr, &e, o[2], m, 0, kind); sp(&e, ")"); }
     else { sp(&e, "("); src(tr, &e, o[1], m, 0, kind); sp(&e, " %s ", op); src(tr, &e, o[2], m, 0, kind); sp(&e, ")"); }
     assign(tr, o[0], kind, sat, e.p);
+    free(e.p);
+}
+
+/* DXBC min/max return the non-NaN operand (D3D11 spec: min(x, NaN) == min(NaN, x) == x). WGSL min(a, b) is "b if b < a,
+   else a", so min(NaN, x) is NaN. When a is NaN the result is b. The NaN test is done on the bits, not with a != a,
+   because WGSL's finite-math assumption lets a compiler fold a != a to false. */
+static void bin_minmax(Tw* tr, Op** o, int sat, const char* op)
+{
+    int m = dm(o[0]), n = popc4(m);
+    const char* vu = vt(K_U, n);
+    Str a = { 0 }, b = { 0 }, e = { 0 };
+    src(tr, &a, o[1], m, 0, K_F);
+    src(tr, &b, o[2], m, 0, K_F);
+    sp(&e, "select(%s(%s, %s), %s, (bitcast<%s>(%s) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))", op, a.p, b.p, b.p, vu, a.p, vu, vu);
+    assign(tr, o[0], K_F, sat, e.p);
+    free(a.p);
+    free(b.p);
+    free(e.p);
+}
+
+/* udiv with a zero divisor: D3D11 returns 0xFFFFFFFF for both the quotient and the remainder, WGSL returns the dividend */
+static void bin_udiv(Tw* tr, Op** o, const char* op)
+{
+    int m = dm(o[0]), n = popc4(m);
+    const char* vu = vt(K_U, n);
+    Str a = { 0 }, b = { 0 }, e = { 0 };
+    src(tr, &a, o[1], m, 0, K_U);
+    src(tr, &b, o[2], m, 0, K_U);
+    sp(&e, "select((%s %s %s), %s(0xFFFFFFFFu), %s == %s(0u))", a.p, op, b.p, vu, b.p, vu);
+    assign(tr, o[0], K_U, 0, e.p);
+    free(a.p);
+    free(b.p);
+    free(e.p);
+}
+
+/* rcp: D3D11 gives +-infinity for +-0 and for denormals (which it flushes) and a correct result elsewhere. WGSL leaves 1/0
+   undefined, so a magnitude below the smallest normal float returns infinity with the sign of the input. */
+static void un_rcp(Tw* tr, Op** o, int sat)
+{
+    int m = dm(o[0]), n = popc4(m);
+    const char *vu = vt(K_U, n), *vf = vt(K_F, n);
+    Str a = { 0 }, e = { 0 };
+    src(tr, &a, o[1], m, 0, K_F);
+    sp(&e, "select((%s(1.0) / %s), bitcast<%s>((bitcast<%s>(%s) & %s(0x80000000u)) | %s(0x7F800000u)), abs(%s) < %s(1.17549435e-38))",
+       vf, a.p, vf, vu, a.p, vu, vu, a.p, vf);
+    assign(tr, o[0], K_F, sat, e.p);
+    free(a.p);
+    free(e.p);
+}
+
+/* div, with the special values D3D11 defines (spec table in section 22): denormal operands are flushed to a signed zero,
+   x / 0 is infinity with the sign of the two operands, 0 / 0 is NaN, and the rest is IEEE. WGSL's x / y is only bounded for
+   |y| in [2^-126, 2^126], so a zero or denormal divisor is handled explicitly: infinity, or NaN when the dividend is zero,
+   denormal or NaN. A divisor that is a finite normal constant (the common case, x / 2.0) skips the extra work. The
+   infinity and NaN results are built from the operands' bits, because the WGSL compiler rejects constant NaN or infinity
+   bit patterns. */
+static int imm_normal_divisor(const Op* o, int dmask)
+{
+    if (o->type != T_IMM32) return 0;
+    for (int c = 0; c < 4; c++) {
+        if (!(dmask & (1 << c))) continue;
+        uint32_t x = o->imm[o->swz[c] & 3], e = (x >> 23) & 0xFF;
+        if (e == 0 || e == 255) return 0;
+    }
+    return 1;
+}
+
+static void bin_div(Tw* tr, Op** o, int sat)
+{
+    if (o[0]->type == T_NULL || o[0]->type == T_OMASK) return;
+    int m = dm(o[0]), n = popc4(m);
+    const char *vu = vt(K_U, n), *vf = vt(K_F, n);
+    Str a = { 0 }, b = { 0 };
+    src(tr, &a, o[1], m, 0, K_F);
+    src(tr, &b, o[2], m, 0, K_F);
+    Str e = { 0 };
+    if (imm_normal_divisor(o[2], m)) {
+        sp(&e, "(%s / %s)", a.p, b.p);
+        assign(tr, o[0], K_F, sat, e.p);
+    } else {
+        ind(tr);
+        sp(&tr->body, "{\n");
+        tr->indent++;
+        ind(tr);
+        sp(&tr->body, "let da_ = %s; let db_ = %s; let ua_ = bitcast<%s>(da_); let ub_ = bitcast<%s>(db_);\n", a.p, b.p, vu, vu);
+        ind(tr);
+        sp(&tr->body, "let fa_ = select(da_, bitcast<%s>(ua_ & %s(0x80000000u)), abs(da_) < %s(1.17549435e-38));\n", vf, vu, vf);
+        ind(tr);
+        sp(&tr->body, "let fb_ = select(db_, bitcast<%s>(ub_ & %s(0x80000000u)), abs(db_) < %s(1.17549435e-38));\n", vf, vu, vf);
+        sp(&e, "select((fa_ / fb_), select(bitcast<%s>(((ua_ ^ ub_) & %s(0x80000000u)) | %s(0x7F800000u)), bitcast<%s>(ua_ | %s(0x7FC00000u)), "
+               "((ua_ & %s(0x7FFFFFFFu)) < %s(0x00800000u)) | ((ua_ & %s(0x7FFFFFFFu)) > %s(0x7F800000u))), (ub_ & %s(0x7FFFFFFFu)) < %s(0x00800000u))",
+           vf, vu, vu, vf, vu, vu, vu, vu, vu, vu, vu);
+        assign(tr, o[0], K_F, sat, e.p);
+        tr->indent--;
+        ind(tr);
+        sp(&tr->body, "}\n");
+    }
+    free(a.p);
+    free(b.p);
+    free(e.p);
+}
+
+/* ftoi and ftou (D3D11 spec): round toward zero, clamp to the target range, and a NaN input gives 0. WGSL leaves NaN
+   unspecified (a GPU gave INT_MIN for it), and its clamp for an out-of-range input is the largest *float* in range, not the
+   largest integer: 2147483648.0 converts to 2147483520 and 4294967296.0 to 4294967040, where D3D gives 0x7FFFFFFF and
+   0xFFFFFFFF. So the upper end is handled explicitly. The lower end already agrees (INT_MIN, and 0 for unsigned). */
+static void un_f2i(Tw* tr, Op** o, int kout)
+{
+    if (o[0]->type == T_NULL || o[0]->type == T_OMASK) return;
+    int m = dm(o[0]), n = popc4(m);
+    const char* vo = vt(kout, n);
+    const char *vu = vt(K_U, n), *vf = vt(K_F, n);
+    const char* zero = kout == K_U ? "0u" : "0";
+    Str a = { 0 }, e = { 0 };
+    src(tr, &a, o[1], m, 0, K_F);
+    if (kout == K_U)
+        sp(&e, "select(select(%s(sa_), %s(0xFFFFFFFFu), sa_ >= %s(4294967296.0)), %s(0u), (bitcast<%s>(sa_) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))",
+           vo, vo, vf, vo, vu, vu, vu);
+    else
+        sp(&e, "select(select(%s(sa_), %s(2147483647), sa_ >= %s(2147483648.0)), %s(0), (bitcast<%s>(sa_) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))",
+           vo, vo, vf, vo, vu, vu, vu);
+    (void)zero;
+    ind(tr);
+    sp(&tr->body, "{\n");
+    tr->indent++;
+    ind(tr);
+    sp(&tr->body, "let sa_ = %s;\n", a.p);
+    assign(tr, o[0], kout, 0, e.p);
+    tr->indent--;
+    ind(tr);
+    sp(&tr->body, "}\n");
+    free(a.p);
+    free(e.p);
+}
+
+/* rsq and sqrt, with the special values D3D11 defines (spec tables in section 22). WGSL's inverseSqrt and sqrt only define
+   [0, +inf], so every other input is covered explicitly:
+     rsq : -inf, -F -> NaN; -0, -denorm -> -inf; +0, +denorm -> +inf; +F; +inf -> +0; NaN -> NaN
+     sqrt: -inf, -F -> NaN; -0, -denorm -> -0;   +0, +denorm -> +0;   +F; +inf -> +inf; NaN -> NaN
+   The operand goes in a scoped let so a long source expression is not repeated. The NaN and infinity results are built
+   from the operand's own bits: a constant NaN or infinity bit pattern would be folded by the WGSL compiler and rejected. */
+static void un_rsqrt(Tw* tr, Op** o, int sat, int is_rsq)
+{
+    if (o[0]->type == T_NULL || o[0]->type == T_OMASK) return;
+    int m = dm(o[0]), n = popc4(m);
+    const char *vu = vt(K_U, n), *vf = vt(K_F, n);
+    Str a = { 0 }, e = { 0 };
+    src(tr, &a, o[1], m, 0, K_F);
+    char nanv[160], tiny[160], nanc[160];
+    snprintf(nanv, sizeof nanv, "bitcast<%s>(bitcast<%s>(sa_) | %s(0x7FC00000u))", vf, vu, vu);
+    snprintf(tiny, sizeof tiny, "abs(sa_) < %s(1.17549435e-38)", vf);
+    snprintf(nanc, sizeof nanc, "(bitcast<%s>(sa_) & %s(0x7FFFFFFFu)) > %s(0x7F800000u)", vu, vu, vu);
+    if (is_rsq)
+        sp(&e, "select(select(select(inverseSqrt(sa_), %s, sa_ < %s(0.0)), bitcast<%s>((bitcast<%s>(sa_) & %s(0x80000000u)) | %s(0x7F800000u)), %s), sa_, %s)",
+           nanv, vf, vf, vu, vu, vu, tiny, nanc);
+    else
+        sp(&e, "select(select(select(sqrt(sa_), %s, sa_ < %s(0.0)), bitcast<%s>(bitcast<%s>(sa_) & %s(0x80000000u)), %s), sa_, %s)",
+           nanv, vf, vf, vu, vu, tiny, nanc);
+    ind(tr);
+    sp(&tr->body, "{\n");
+    tr->indent++;
+    ind(tr);
+    sp(&tr->body, "let sa_ = %s;\n", a.p);
+    assign(tr, o[0], K_F, sat, e.p);
+    tr->indent--;
+    ind(tr);
+    sp(&tr->body, "}\n");
+    free(a.p);
     free(e.p);
 }
 
@@ -1063,6 +1250,14 @@ const char* dxbc_wgsl_helpers(void)
     sp(&g, "fn uew_bits2(v: vec2<u32>) -> vec2<f32> { return bitcast<vec2<f32>>(v); }" NL "fn uew_bits3(v: vec3<u32>) -> vec3<f32> { return bitcast<vec3<f32>>(v); }" NL
            "fn uew_bits4(v: vec4<u32>) -> vec4<f32> { return bitcast<vec4<f32>>(v); }" NL);
     sp(&g, "fn uew_bits(v: u32) -> f32 { return bitcast<f32>(v); }\n");
+    /* uew_ftzN: a denormal becomes a signed zero (D3D11 float maths); uew_satN: saturate with sat(NaN) = 0, as D3D11 defines it */
+    for (int n = 1; n <= 4; n++) {
+        const char *vf = vt(K_F, n), *vu = vt(K_U, n);
+        sp(&g, "fn uew_ftz%d(x: %s) -> %s { return select(x, bitcast<%s>(bitcast<%s>(x) & %s(0x80000000u)), abs(x) < %s(1.17549435e-38)); }\n",
+           n, vf, vf, vf, vu, vu, vf);
+        sp(&g, "fn uew_sat%d(x: %s) -> %s { return select(saturate(x), %s(0.0), (bitcast<%s>(x) & %s(0x7FFFFFFFu)) > %s(0x7F800000u)); }\n",
+           n, vf, vf, vf, vu, vu, vu);
+    }
     sp(&g, "fn uew_f32tof16(v: f32) -> u32 { return pack2x16float(vec2<f32>(v, 0.0)) & 0xFFFFu; }\n"
            "fn uew_firstbit_hi(v: u32) -> u32 { return select(31u - firstLeadingBit(v), 0xFFFFFFFFu, v == 0u); }\n"
            "fn uew_firstbit_shi(v: i32) -> u32 { let l = firstLeadingBit(v); return select(31u - bitcast<u32>(l), 0xFFFFFFFFu, l == -1i); }\n"
@@ -1284,14 +1479,24 @@ int dxbc_to_wgsl_ex(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxW
         default: {
             while (rd->pos < start + len && nops < 8) o[nops++] = read_op(rd);
             int m = nops ? dm(o[0]) : 1, nn = popc4(m);
+            tr->ftz = 0;
+            if (opt && opt->flush_denorm)
+                switch (opc) {   /* float maths: add, mul, div, mad, dot, min, max, compares, frc, rounding, rcp, rsq, sqrt, exp, log, sincos, derivatives, ftoi, ftou */
+                case 0: case 56: case 14: case 50: case 15: case 16: case 17: case 51: case 52: case 24: case 57: case 49: case 29:
+                case 26: case 64: case 65: case 66: case 67: case 68: case 75: case 129: case 25: case 47: case 77:
+                case 11: case 12: case 122: case 123: case 124: case 125: case 27: case 28:
+                    tr->ftz = 1;
+                    break;
+                default: break;
+                }
             Str e = { 0 };
             static const int KU1[] = { K_U }, KUUU[] = { K_U, K_U, K_U }, KUUI[] = { K_U, K_U, K_I }, KUUUU[] = { K_U, K_U, K_U, K_U }, KF1[] = { K_F }, KUU[] = { K_U, K_U };
             switch (opc) {
             case 0: bin(tr, o, sat, K_F, "+", 0); break;
             case 56: bin(tr, o, sat, K_F, "*", 0); break;
-            case 14: bin(tr, o, sat, K_F, "/", 0); break;
-            case 51: bin(tr, o, sat, K_F, "min", 1); break;
-            case 52: bin(tr, o, sat, K_F, "max", 1); break;
+            case 14: bin_div(tr, o, sat); break;
+            case 51: bin_minmax(tr, o, sat, "min"); break;
+            case 52: bin_minmax(tr, o, sat, "max"); break;
             case 50:
                 sp(&e, "fma("); src(tr, &e, o[1], m, 0, K_F); sp(&e, ", "); src(tr, &e, o[2], m, 0, K_F); sp(&e, ", "); src(tr, &e, o[3], m, 0, K_F); sp(&e, ")");
                 assign(tr, o[0], K_F, sat, e.p);
@@ -1332,11 +1537,11 @@ int dxbc_to_wgsl_ex(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxW
             case 65: un(tr, o, sat, K_F, K_F, "floor"); break;
             case 66: un(tr, o, sat, K_F, K_F, "ceil"); break;
             case 67: un(tr, o, sat, K_F, K_F, "trunc"); break;
-            case 68: un(tr, o, sat, K_F, K_F, "inverseSqrt"); break;
-            case 75: un(tr, o, sat, K_F, K_F, "sqrt"); break;
+            case 68: un_rsqrt(tr, o, sat, 1); break;
+            case 75: un_rsqrt(tr, o, sat, 0); break;
             case 25: un(tr, o, sat, K_F, K_F, "exp2"); break;
             case 47: un(tr, o, sat, K_F, K_F, "log2"); break;
-            case 129: sp(&e, "(1.0 / "); src(tr, &e, o[1], m, 0, K_F); sp(&e, ")"); assign(tr, o[0], K_F, sat, e.p); break;
+            case 129: un_rcp(tr, o, sat); break;
             case 11: case 122: case 123: un(tr, o, sat, K_F, K_F, tr->stage == 0 ? (opc == 123 ? "dpdxFine" : opc == 122 ? "dpdxCoarse" : "dpdx") : "fract(0.0)*"); break;
             case 12: case 124: case 125: un(tr, o, sat, K_F, K_F, tr->stage == 0 ? (opc == 125 ? "dpdyFine" : opc == 124 ? "dpdyCoarse" : "dpdy") : "fract(0.0)*"); break;
             case 77:
@@ -1370,8 +1575,8 @@ int dxbc_to_wgsl_ex(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxW
                 break;
             case 78:
                 defer_begin(tr);
-                if (o[0]->type != T_NULL) { Op* t[3] = { o[0], o[2], o[3] }; bin(tr, t, 0, K_U, "/", 0); }
-                if (o[1]->type != T_NULL) { Op* t[3] = { o[1], o[2], o[3] }; bin(tr, t, 0, K_U, "%", 0); }
+                if (o[0]->type != T_NULL) { Op* t[3] = { o[0], o[2], o[3] }; bin_udiv(tr, t, "/"); }
+                if (o[1]->type != T_NULL) { Op* t[3] = { o[1], o[2], o[3] }; bin_udiv(tr, t, "%"); }
                 defer_end(tr);
                 break;
             case 35: case 82: {
@@ -1392,8 +1597,8 @@ int dxbc_to_wgsl_ex(const uint8_t* code, size_t size, const DxWgslOpts* opt, DxW
             case 41: shift(tr, o, K_I, "<<"); break;
             case 42: shift(tr, o, K_I, ">>"); break;
             case 85: shift(tr, o, K_U, ">>"); break;
-            case 27: un(tr, o, 0, K_F, K_I, vt(K_I, nn)); break;
-            case 28: un(tr, o, 0, K_F, K_U, vt(K_U, nn)); break;
+            case 27: un_f2i(tr, o, K_I); break;
+            case 28: un_f2i(tr, o, K_U); break;
             case 43: un(tr, o, sat, K_I, K_F, vt(K_F, nn)); break;
             case 86: un(tr, o, sat, K_U, K_F, vt(K_F, nn)); break;
             case 131: per_comp(tr, o, "unpack2x16float", KU1, 1, K_F, ".x"); break;
