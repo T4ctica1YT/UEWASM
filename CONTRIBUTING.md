@@ -20,6 +20,7 @@ project's rules, recipes for the common kinds of change, and which tests to run.
 - Runtime changes (`runtime/`) need only a relink, not a new lift: running `uewasm-cli recomp` again with the same
   output folder recompiles changed runtime files and binds newly added `HLE()` functions (`refresh`). Lifter changes
   (`rustlift/src/`) need a full recompile.
+- **`--priority low`** keeps the PC usable during a build. It's slower but produces the same output.
 
 ## Rules
 
